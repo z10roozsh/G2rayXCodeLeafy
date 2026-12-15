@@ -9,8 +9,14 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.g2ray.client.G2RayApplication
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
+import com.g2ray.client.network.ConfigSync
+import com.g2ray.client.network.SyncPair
+import com.g2ray.client.network.SyncPlan
+import com.g2ray.client.network.SyncResult
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.ui.ConfigSyncController
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -21,6 +27,62 @@ import java.security.MessageDigest
 /** Operator-only additive sync. A raw export never belongs in arguments, logs or shared storage. */
 @RunWith(AndroidJUnit4::class)
 class CodespaceImportDeviceTest {
+    /** For a trusted operator on a debug build. Only the app-private cache receives the key. */
+    @Test fun pairActiveAccountAndCheckAutomaticRefresh() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Explicit livePair opt-in required", args.getString("livePair") == "true")
+        val context = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val expected = requireNotNull(args.getString("expectedCodespace"))
+        val input = File(context.cacheDir, "g2ray-pair-once.key")
+        val pair = try {
+            require(input.isFile && input.length() in 64L..66L)
+            SyncPair(expected, 8088, input.readText(Charsets.US_ASCII).trim())
+        } finally {
+            check(!input.exists() || input.delete()) { "Could not discard temporary pairing key" }
+        }
+        val network = context.getSystemService(ConnectivityManager::class.java)
+        fun stopped() = SocketProtector.vpnService == null &&
+            network.getNetworkCapabilities(network.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true &&
+            VpnStateRepository.state.value.tunnelState in setOf(TunnelState.Disabled, TunnelState.Disconnected)
+        check(stopped())
+        val repo = context.accountRepository
+        check(repo.savedDataReady.value && repo.loadError.value == null)
+        val prefs = VpnEnginePreferences(context.secureStore)
+        val settings = prefs.readSettings()
+        val selection = repo.activeSelection.value
+        val accounts = repo.accounts.value
+        val account = accounts.single { it.enabled && it.codespaceName == expected && it.id == selection.accountId }
+        val old = repo.profiles.value
+        val local = old.filter { it.accountId == account.id }
+        val credentials = local.mapNotNull { VlessUriParser.parse(it.rawUri).getOrNull() }
+            .filter { CodespaceProfileIdentity.matches(it, expected) }.map { it.uuid }.toSet()
+        val previous = repo.pairing(account.id)
+        require(previous == null || previous.port == pair.port && previous.secret == pair.secret)
+        val client = ConfigSync()
+        val result = runBlocking { client.fetch(pair, null) }
+        check(result is SyncResult.Bundle) { "Live fetch: ${(result as SyncResult.Status).name}" }
+        require(result.profiles.all { it.uuid in credentials }) { "Server credential differs from saved routes" }
+        val validator = requireNotNull(result.etag)
+        check(runBlocking { client.fetch(pair, validator) } == SyncResult.Status.Current)
+        val plan = SyncPlan.stage(account.id, previous, pair, local, result)
+        check(plan.additive && selection.profileId != null && stopped())
+        repo.applySync(plan, automatic = true)
+        check(repo.reloadSavedData())
+        check(repo.pairing(account.id)?.automatic == true && repo.pairing(account.id)?.etag == validator)
+        val after = repo.profiles.value
+        check(after.containsAll(old) && after.size == old.size + plan.added.size)
+        check(repo.activeSelection.value == selection && repo.accounts.value == accounts && prefs.readSettings() == settings)
+        val refresh = runBlocking {
+            ConfigSyncController(repo, this, client, ::stopped).also { it.refreshActiveIfDue() }
+        }
+        check(refresh.results.value[account.id]?.message == SyncResult.Status.Current.text)
+        check(repo.profiles.value == after && repo.activeSelection.value == selection && prefs.readSettings() == settings)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("stream", "\nLIVE_PAIR exported=${result.profiles.size} added=${plan.added.size} " +
+                "retained=${old.size} auto_refresh=current selection_unchanged=true settings_unchanged=true\n")
+        })
+    }
+
     @Test fun importMissingRoutesFromPrivateBundle() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Explicit liveImport opt-in required", args.getString("liveImport") == "true")

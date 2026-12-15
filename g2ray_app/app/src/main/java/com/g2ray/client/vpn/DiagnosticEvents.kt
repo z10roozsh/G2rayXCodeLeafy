@@ -29,6 +29,14 @@ internal object DiagnosticEvents {
         while (events.size >= 200) events.removeFirst()
         events.addLast("$now $summary")
     }
+    @Synchronized fun isEnabled(): Boolean = enabled
+
+    @Synchronized fun recordSample(sample: PhaseSample) {
+        if (!enabled) return
+        while (events.size >= 200) events.removeFirst()
+        events.addLast("${System.currentTimeMillis()} ${sample.summary()}")
+    }
+
     @Synchronized fun export(): String = "G2Ray connection events (timestamps: epoch milliseconds)\n" +
         if (!enabled) "Diagnostics disabled." else events.joinToString("\n").ifEmpty { "No connection transitions recorded." }
 

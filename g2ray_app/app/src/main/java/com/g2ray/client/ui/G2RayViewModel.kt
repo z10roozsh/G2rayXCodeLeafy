@@ -725,6 +725,9 @@ class G2RayViewModel internal constructor(
 
     private var currentWakeJob: Job? = null
     private var configurationMutationJob: Job? = null
+    internal val configSync = ConfigSyncController(repository, viewModelScope) {
+        configurationMutationAllowedNow() && configurationMutationJob?.isActive != true && savedDataReady.value
+    }
     private val _isSavingSettings = MutableStateFlow(false)
     val isSavingSettings = _isSavingSettings.asStateFlow()
     private var currentDelayProbeJob: Job? = null

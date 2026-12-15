@@ -7409,6 +7409,27 @@ if [[ "${G2RAY_SOURCE_ONLY:-}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
+run_config_sync() {
+    local action="$1" port="${G2RAY_SYNC_PORT:-8088}"
+    if [[ "$action" != disable ]] && {
+        [[ ! "$port" =~ ^[1-9][0-9]{3,4}$ ]] ||
+        (( port < 1024 || port > 65535 || port == 10#$XRAY_PORT || port == 10#$WS_PORT ))
+    }; then
+        printf 'Choose a sync port from 1024 through 65535 distinct from Xray and WS.\n' >&2
+        return 2
+    fi
+    python3 -I -B "$BASE_DIR/scripts/g2ray-sync-server.py" "$action" \
+        --port "$port" --name "$CODESPACE_NAME" --key-file "$DATA_DIR/config-sync.key" \
+        --bundle "$CODESPACE_BUNDLE_FILE"
+}
+
+if [[ "${1:-}" == "--config-sync" ]]; then
+    case "${2:-}" in
+        enable|status|pair|rotate|disable) run_config_sync "$2"; exit $? ;;
+        *) printf '%s\n' 'Usage: bash g2ray.sh --config-sync {enable|status|pair|rotate|disable}' >&2; exit 2 ;;
+    esac
+fi
+
 if [[ "${1:-}" == "--mobile-update" ]]; then
     case "${2:-}" in
         enable|disable|status|pull) run_mobile_checkout "$2"; exit $? ;;
@@ -7573,6 +7594,9 @@ if [[ "${1:-}" == "--silent-start" ]]; then
             || log_event WARN "boot_status nonfatal_write_failed reason=silent_start"
     elif prepare_headless_runtime "silent_start" >/dev/null 2>&1; then
         start_background_tasks || log_event WARN "headless_start reason=silent_start supervisor_start_deferred"
+        if [[ -s "$DATA_DIR/config-sync.key" ]]; then
+            run_config_sync resume || log_event WARN "config_sync resume_failed"
+        fi
         if wait_for_xhttp_route_ready "silent_start_verify" "$G2RAY_SILENT_START_VERIFY_SEC" >/dev/null 2>&1; then
             read -r _boot_code _boot_ms _boot_reason < <(xhttp_probe_metrics external)
             write_boot_status "ready" "silent_start" "Xray listener and the Codespaces route are usable." "${_boot_code:-0}" "${_boot_ms:-0}" \

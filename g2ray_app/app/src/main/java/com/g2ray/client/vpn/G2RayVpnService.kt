@@ -1781,6 +1781,7 @@ class G2RayVpnService : VpnService() {
                 tunnelState = tunnelState,
                 message = message,
                 routeReady = tunnelState == TunnelState.Connected && tunnelVerified,
+                usingStandby = tunnelState == TunnelState.Connected && activeStandbyName != null,
                 tunnelVerified = tunnelVerified,
                 downloadBps = if (resetSpeed || !hasMeasuredTunnelTraffic) 0 else previous.downloadBps,
                 uploadBps = if (resetSpeed || !hasMeasuredTunnelTraffic) 0 else previous.uploadBps,

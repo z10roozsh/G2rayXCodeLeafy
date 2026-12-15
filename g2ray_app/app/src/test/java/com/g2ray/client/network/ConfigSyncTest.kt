@@ -1,0 +1,199 @@
+package com.g2ray.client.network
+
+import android.util.Base64
+import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
+import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.ui.ConfigSyncController
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+@RunWith(RobolectricTestRunner::class)
+class ConfigSyncTest {
+    private val store = InMemorySecureStore()
+    private val repo = AccountRepository(store)
+    private val space = "demo-space"
+    private val host = "$space-443.app.github.dev"
+    private val id = repo.addAccount("Demo", "", space).id
+    private val token = "a".repeat(64)
+    private val pair = SyncPair(space, 8088, token)
+    private val etag = "\"" + "b".repeat(64) + "\""
+    private fun uri(path: String = "/test", sni: String = host, header: String = host, address: String = host) =
+        "vless://11111111-1111-4111-8111-111111111111@$address:443?encryption=none&security=tls" +
+            "&sni=$sni&host=$header&type=xhttp&path=$path&mode=packet-up&alpn=h2#test"
+
+    private fun json(link: String = uri(), name: String = space, schema: Int = 2) =
+        """{"schema_version":$schema,"codespace_name":"$name","configs":["$link"]}"""
+
+    private fun plan(vararg paths: String): SyncPlan {
+        val profiles = paths.map { VlessUriParser.parse(uri(it)).getOrThrow() }
+        return SyncPlan.stage(id, repo.pairing(id), pair, repo.profiles.value, SyncResult.Bundle(profiles, etag))
+    }
+
+    private fun pairingCode(secret: String) = SyncPair.PREFIX + Base64.encodeToString(
+        """{"v":1,"codespace":"demo-space","port":8088,"token":"$secret"}""".toByteArray(),
+        Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING
+    )
+
+    @Test fun pairingNeverUsesAccountKeyAndRejectsOtherCredentialFormats() {
+        repo.setGitHubToken(id, "ghp_" + "x".repeat(36))
+        assertNull(repo.pairing(id))
+        assertTrue(runCatching { SyncPair.parse(pairingCode("ghp_" + "x".repeat(36))) }.isFailure)
+        assertTrue(runCatching { SyncPair("../demo-space", 8088, token) }.isFailure)
+        assertEquals(token, SyncPair.parse(pairingCode(token)).secret)
+        assertFalse(pair.toString().contains(token))
+    }
+
+    @Test fun validatesBothAuthoritiesSchemaDestinationAndWholeDocument() {
+        val bad = listOf(json(schema = 3), json(name = "other"), json(uri(sni = "wrong.example")),
+            json(uri(header = "other-443.app.github.dev")), json(uri(address = "127.0.0.1")),
+            json(uri(address = "wrong.example")), json() + "{}", json().replace("configs", "profiles"),
+            json().replace("]}", ",\"bogus\"]}"), json().replace("443.app", "8443.app"))
+        bad.forEach { assertTrue(runCatching { ConfigSync.parseBundle(it.toByteArray(), space) }.isFailure) }
+        assertEquals(1, ConfigSync.parseBundle(json(uri(address = "20.88.1.1")).toByteArray(), space).size)
+        val ws = uri().replace("443.app", "8443.app").replace("type=xhttp", "type=ws")
+        assertEquals(1, ConfigSync.parseBundle(json(ws).toByteArray(), space).size)
+    }
+
+    @Test fun preservesManualProfilesOnRotationAndAfterUnpair() {
+        val manual = repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/manual")).getOrThrow())).single()
+        val before = repo.activeSelection.value
+        repo.applySync(plan("/manual", "/old"), true)
+        val owned = repo.profiles.value.last().id
+        assertEquals(listOf(owned), repo.pairing(id)!!.managedIds)
+        val change = plan("/new")
+        assertEquals(1, change.replacements.size)
+        assertFalse(change.additive)
+        repo.applySync(change, true)
+        assertEquals(manual, repo.profiles.value.first())
+        assertEquals(before, repo.activeSelection.value)
+        assertEquals(owned, repo.profiles.value.last().id)
+        val reloaded = AccountRepository(store)
+        assertEquals(owned, reloaded.pairing(id)!!.managedIds.single())
+        reloaded.unpair(id)
+        assertNull(reloaded.pairing(id))
+        assertEquals(2, reloaded.profiles.value.size)
+        assertNull(store.getString("config_sync_json"))
+    }
+
+    @Test fun retiringSelectedManagedProfileOnlyChoosesAnExistingReplacement() {
+        repo.applySync(plan("/a", "/b"), false)
+        val first = repo.profiles.value.first()
+        repo.selectProfile(first.id)
+        val next = plan("/b")
+        assertEquals(setOf(first.id), next.retire)
+        repo.applySync(next, false)
+        assertEquals(repo.profiles.value.single().id, repo.activeSelection.value.profileId)
+        assertEquals(repo.profiles.value.single().id, repo.accounts.value.single().lastSelectedProfileId)
+    }
+
+    @Test fun accountChangeRevokesPairingAndDeletionClearsValidator() {
+        repo.applySync(plan("/a"), true)
+        val old = plan("/b")
+        repo.deleteProfile(repo.profiles.value.single().id)
+        assertNull(repo.pairing(id)?.etag)
+        assertTrue(runCatching { repo.applySync(old, true) }.isFailure)
+        repo.updateAccount(id, "Changed", "", "other-space")
+        assertNull(repo.pairing(id))
+        assertNull(AccountRepository(store).pairing(id))
+        assertTrue(runCatching { repo.applySync(plan("/b"), true) }.isFailure)
+    }
+
+    @Test fun stalePreviewCannotOverwriteConcurrentManualImport() {
+        val pending = plan("/a")
+        repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/local")).getOrThrow()))
+        assertTrue(runCatching { repo.applySync(pending, false) }.isFailure)
+        assertNull(repo.pairing(id))
+        assertEquals("/local", repo.profiles.value.single().path)
+    }
+
+    @Test fun atomicWriteFailureLeavesNoPartialPairOrOrphanedKey() {
+        store.shouldFail = true
+        assertTrue(runCatching { repo.applySync(plan("/a"), true) }.isFailure)
+        assertNull(repo.pairing(id))
+        assertTrue(repo.profiles.value.isEmpty())
+        store.shouldFail = false
+        repo.applySync(plan("/a"), false)
+        store.shouldFail = true
+        assertTrue(runCatching { repo.deleteAccount(id) }.isFailure)
+        assertTrue(runCatching { repo.unpair(id) }.isFailure)
+        assertEquals(token, repo.pairing(id)?.secret)
+        assertEquals(1, repo.accounts.value.size)
+        store.shouldFail = false
+        repo.deleteAccount(id)
+        assertNull(store.getString("config_sync_json"))
+        assertNull(repo.pairing(id))
+    }
+
+    @Test fun httpAndValidationOutcomesAreDistinct() = runBlocking {
+        var code = 200
+        var body = json()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("https://demo-space-8088.app.github.dev/v1/sync", request.url.toString())
+            assertEquals("Bearer $token", request.header("Authorization"))
+            Response.Builder().request(request).code(code).message("fixture").protocol(Protocol.HTTP_1_1)
+                .header("ETag", etag).body(body.toResponseBody()).build()
+        }.build()
+        val sync = ConfigSync(client)
+        try {
+            val updated = sync.fetch(pair, null) as SyncResult.Bundle
+            assertEquals(etag, updated.etag)
+            code = 304
+            assertEquals(SyncResult.Status.Current, sync.fetch(pair, updated.etag))
+            assertEquals(SyncResult.Status.Invalid, sync.fetch(pair, null))
+            code = 200
+            for (invalid in listOf("not-json", "a".repeat(262145), json(name = "other"))) {
+                body = invalid
+                assertEquals(SyncResult.Status.Invalid, sync.fetch(pair, null))
+            }
+            for ((status, expected) in listOf(401 to SyncResult.Status.Unauthorized,
+                403 to SyncResult.Status.Unauthorized, 429 to SyncResult.Status.Limited,
+                503 to SyncResult.Status.Unavailable)) {
+                code = status
+                assertEquals(expected, sync.fetch(pair, null))
+            }
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test fun optInAutoAddsNewRoutesButDoesNotRotateWithoutApproval() {
+        var requests = 0
+        var body = json(uri("/first"))
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests++
+            Response.Builder().request(chain.request()).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).body(body.toResponseBody()).build()
+        }.build()
+        fun refresh() = runBlocking {
+            ConfigSyncController(repo, this, ConfigSync(client)) { true }.refreshActiveIfDue()
+        }
+        refresh()
+        assertEquals(0, requests)
+        val ui = runBlocking {
+            ConfigSyncController(repo, this, ConfigSync(client)) { true }.also { it.fetch(id, pairingCode(token)) }
+        }
+        assertNull(repo.pairing(id))
+        repo.applySync(ui.results.value.getValue(id).plan!!, true)
+        body = json(uri("/first")).replace("]}", ",\"${uri("/second")}\"]}")
+        refresh()
+        assertEquals(2, repo.profiles.value.size)
+        body = json(uri("/third"))
+        refresh()
+        assertEquals(listOf("/first", "/second"), repo.profiles.value.map { it.path })
+        repo.setAutomaticSync(id, false)
+        refresh()
+        assertEquals(3, requests)
+        client.connectionPool.evictAll()
+        client.dispatcher.executorService.shutdown()
+    }
+}

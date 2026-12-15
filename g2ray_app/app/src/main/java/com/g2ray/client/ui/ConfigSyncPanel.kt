@@ -1,0 +1,52 @@
+package com.g2ray.client.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
+@Composable
+internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = null) {
+    val sync = vm.configSync
+    val paired by vm.repository.pairedIds.collectAsStateWithLifecycle()
+    val states by sync.results.collectAsStateWithLifecycle()
+    val result = states[id]
+    val binding = if (id in paired) vm.repository.pairing(id) else null
+    if (binding == null && result == null) return
+    val plan = result?.plan
+    if (label != null && result == null) return
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (label != null) Text(label, style = MaterialTheme.typography.labelLarge)
+        result?.let {
+            Text(it.message, style = MaterialTheme.typography.bodyMedium,
+                color = if (it.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+        }
+        if (plan != null) {
+            var auto by remember(plan) { mutableStateOf(binding?.automatic == true) }
+            Text("${plan.pair.space} : ${plan.pair.port}  /  ${plan.ports}")
+            if (!plan.additive) Text("Only previously synced configs will be updated or retired.")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = auto, onCheckedChange = { auto = it })
+                Text("Auto-sync new configs on app open")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { sync.apply(id, plan, auto) }) { Text("Apply sync") }
+                TextButton(onClick = { sync.clear(id) }) { Text("Cancel") }
+            }
+        } else if (binding != null && label == null) {
+            val enabled = result?.busy != true
+            Text("Paired: ${binding.space} : ${binding.port}", style = MaterialTheme.typography.labelLarge)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Auto-sync new configs on app open", modifier = Modifier.weight(1f))
+                Switch(checked = binding.automatic, enabled = enabled, onCheckedChange = { sync.setAutomatic(id, it) })
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(enabled = enabled, onClick = { sync.fetch(id) }) { Text("Sync account") }
+                TextButton(enabled = enabled, onClick = { sync.unpair(id) }) { Text("Unpair") }
+            }
+        }
+    }
+}

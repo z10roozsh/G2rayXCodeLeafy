@@ -35,6 +35,10 @@ internal class VpnProbeTimingTrace(
 
     fun summaries(): List<String> = requests.map { it.summary() }
 
+    // Synthetic, single-call probes only. Never export raw labels or exception messages.
+    fun sample(target: ProbeTarget, expected: Int, received: Long, failure: Exception?) =
+        requests.singleOrNull()?.sample(target, expected, received, failure)
+
     private inner class RequestTiming(private val endpoint: String, private val id: Long?) : EventListener() {
         private val events = ConcurrentLinkedQueue<String>()
         private val eventCount = AtomicInteger(0)
@@ -125,6 +129,33 @@ internal class VpnProbeTimingTrace(
             record(result)
             finishedAt = timeOrNull()
             outcome = result
+        }
+
+        fun sample(target: ProbeTarget, expected: Int, received: Long, failure: Exception?): PhaseSample {
+            val elapsed = events.associate { it.substringBefore(':') to it.substringAfter(':').toLong() }
+            val end = ((finishedAt ?: timeOrNull() ?: 0L) - (startedAt ?: 0L)).coerceAtLeast(0)
+            fun duration(from: String, until: Long?) = elapsed[from]?.let { ((until ?: end) - it).coerceAtLeast(0) }
+            val stage = when {
+                responseCode != null && responseCode != target.status -> "http"
+                responseCode != null && received > expected -> "oversize"
+                responseCode != null && received < expected -> "body_truncated"
+                failure == null && responseCode == target.status -> "none"
+                responseCode != null -> "body"
+                "request_sent" in elapsed || "connection_acquired" in elapsed -> "headers"
+                "tls_start" in elapsed && elapsed.getValue("tls_start") >= (elapsed["connect_start"] ?: 0L) -> "tls"
+                connectAttempted -> "connect"
+                "dns_start" in elapsed -> "dns"
+                else -> "request"
+            }
+            return PhaseSample(
+                target, duration("dns_start", elapsed["dns_end"]),
+                duration("connect_start", elapsed["tls_start"] ?: elapsed["connect_end"]),
+                duration("tls_start", elapsed["tls_end"]),
+                duration("request_sent", elapsed["response_headers"]),
+                duration("response_headers_end", elapsed["response_body_end"]),
+                end, acquiredWithoutConnect, responseCode, expected, received, stage,
+                failure is java.io.InterruptedIOException
+            )
         }
 
         fun summary(): String {

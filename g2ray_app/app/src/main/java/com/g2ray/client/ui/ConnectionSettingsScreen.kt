@@ -1,6 +1,13 @@
 package com.g2ray.client.ui
 
 import android.app.StatusBarManager
+import android.net.ConnectivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import com.g2ray.client.vpn.ConnectionCheck
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import android.content.ComponentName
 import android.content.Intent
 import android.graphics.drawable.Icon
@@ -33,6 +40,41 @@ internal fun SettingSwitch(title: String, checked: Boolean, enabled: Boolean, he
         FeatureInfoButton(help)
         Switch(checked = checked, enabled = enabled, onCheckedChange = onChange,
             modifier = Modifier.semantics { contentDescription = title })
+    }
+}
+
+@Composable
+private fun QuickConnectionCheck(connected: Boolean, vm: G2RayViewModel) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var job by remember { mutableStateOf<Job?>(null) }
+    var summary by remember { mutableStateOf("") }
+    OutlinedButton(onClick = {
+        if (job != null) {
+            job?.cancel()
+        } else {
+            summary = ""
+            job = scope.launch {
+                try {
+                    val cm = checkNotNull(context.getSystemService(ConnectivityManager::class.java))
+                    summary = ConnectionCheck.run(cm, vm.routingPolicy.value)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    summary = "Connection check unavailable."
+                } finally {
+                    job = null
+                }
+            }
+        }
+    }, enabled = connected || job != null) {
+        Text(if (job == null) "Check connection (512 KiB)" else "Cancel check")
+    }
+    if (summary.isNotEmpty()) {
+        Text(summary, style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = {
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("G2Ray timings", summary))
+        }) { Text("Copy timings") }
     }
 }
 
@@ -98,6 +140,7 @@ internal fun ConnectionSettingsScreen(vm: G2RayViewModel, onBack: () -> Unit) {
                 FeatureInfoButton(FeatureHelp.Protection)
             }
             HorizontalDivider()
+            QuickConnectionCheck(vpn.tunnelVerified && vpn.tunnelState == TunnelState.Connected, vm)
             SettingSwitch("Connection diagnostics", diagnostics, true, FeatureHelp.Diagnostics, vm::setDiagnosticsEnabled)
             OutlinedButton(onClick = {
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {

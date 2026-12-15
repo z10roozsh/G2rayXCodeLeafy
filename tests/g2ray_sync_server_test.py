@@ -1,0 +1,142 @@
+import http.client
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import threading
+import unittest
+
+SPEC = importlib.util.spec_from_file_location(
+    "g2ray_sync", Path(__file__).resolve().parents[1] / "scripts" / "g2ray-sync-server.py"
+)
+sync = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(sync)
+
+
+class SyncLifecycleTest(unittest.TestCase):
+    def test_opt_in_resume_rotation_and_disable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "config-sync.key"
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+
+            def manage(action):
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", sync.__file__, action, "--key-file", str(key),
+                     "--bundle", str(Path(tmp) / "bundle"), "--name", "demo-space", "--port", str(port)],
+                    capture_output=True, timeout=10
+                )
+
+            self.assertNotEqual(manage("status").returncode, 0)
+            self.assertFalse(key.exists())
+            try:
+                result = manage("enable")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                original = sync.read_key(key)
+                self.assertIsNotNone(original)
+                self.assertNotIn(original.encode(), result.stdout)
+                self.assertEqual(manage("resume").returncode, 0)
+                self.assertEqual(sync.read_key(key), original)
+                self.assertEqual(manage("rotate").returncode, 0)
+                self.assertNotEqual(sync.read_key(key), original)
+                self.assertEqual(manage("status").returncode, 0)
+            finally:
+                self.assertEqual(manage("disable").returncode, 0)
+            self.assertFalse(key.exists())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    # Windows can delay ECONNREFUSED on loopback for two seconds.
+                    with socket.create_connection(("127.0.0.1", port), timeout=3):
+                        pass
+                except ConnectionRefusedError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("Disabled sync listener is still active")
+
+
+class SyncServerTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.bundle = Path(root.name) / "bundle"
+        self.key = Path(root.name) / "key"
+        sync.rotate_key(self.key)
+        self.secret = sync.read_key(self.key)
+        self.obj = {"schema_version": 2, "codespace_name": "demo-space",
+                    "configs": ["vless://test"], "generated_at": "first"}
+        self.bundle.write_text(json.dumps(self.obj))
+        self.server = sync.ExportServer(0, self.key, self.bundle, "demo-space")
+        self.addCleanup(self.server.server_close)
+        worker = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, key=None, etag=None, forwarded="fixture"):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=2)
+        try:
+            headers = {"Authorization": "Bearer " + (self.secret if key is None else key),
+                       "X-Forwarded-For": forwarded}
+            if etag:
+                headers["If-None-Match"] = etag
+            conn.request("GET", "/v1/sync", headers=headers)
+            res = conn.getresponse()
+            return res.status, res.read(), res.getheader("ETag")
+        finally:
+            conn.close()
+
+    def test_real_envelope_etag_and_revocation(self):
+        status, body, etag = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["configs"], self.obj["configs"])
+        self.obj["generated_at"] = "second"
+        self.bundle.write_text(json.dumps(self.obj))
+        self.assertEqual(self.request(etag=etag), (304, b"", etag))
+        sync.rotate_key(self.key)
+        self.assertEqual(self.request(etag=etag)[0], 401)
+        self.assertEqual(self.request(key=sync.read_key(self.key))[0], 200)
+        self.key.unlink()
+        self.assertEqual(self.request()[0], 503)
+
+    def test_bound_global_failure_budget_and_no_trust_in_forwarded_header(self):
+        for i in range(12):
+            status, body, _ = self.request("wrong", forwarded=str(i))
+            self.assertEqual(status, 401 if i < 10 else 429)
+            self.assertEqual(body, b"")
+        self.assertEqual(len(self.server.failed), 10)
+        self.assertEqual(self.request()[0], 200)
+
+    def test_refuses_wrong_schema_origin_and_missing_export(self):
+        for change in [dict(schema_version=1), dict(codespace_name="other"), dict(configs=[])]:
+            self.bundle.write_text(json.dumps(dict(self.obj, **change)))
+            self.assertEqual(self.request()[0], 503)
+        self.bundle.unlink()
+        self.assertEqual(self.request()[0], 503)
+
+    def test_rejects_oversized_export_before_reading(self):
+        with self.bundle.open("wb") as f:
+            f.truncate(sync.MAX_BYTES + 1)
+        from unittest.mock import MagicMock
+        with self.bundle.open("rb") as actual:
+            path = MagicMock()
+            stream = path.open.return_value.__enter__.return_value
+            stream.fileno.return_value = actual.fileno()
+            with self.assertRaises(ValueError):
+                sync.load_bundle(path, "demo-space")
+            stream.read.assert_not_called()
+        self.assertEqual(self.request()[0], 503)
+
+    def test_readiness_is_bound_to_listener_and_key(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(name="demo-space", port=self.server.server_port)
+        self.assertTrue(sync.healthy(args, self.secret))
+        self.assertFalse(sync.healthy(args, "0" * 64))
+        args.name = "other"
+        self.assertFalse(sync.healthy(args, self.secret))

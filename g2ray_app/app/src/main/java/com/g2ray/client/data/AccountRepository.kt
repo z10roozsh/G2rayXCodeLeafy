@@ -1,6 +1,8 @@
 package com.g2ray.client.data
 
 import com.g2ray.client.model.*
+import com.g2ray.client.network.SyncBinding
+import com.g2ray.client.network.SyncPlan
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
 import com.squareup.moshi.Moshi
@@ -49,6 +51,12 @@ class AccountRepository(private val store: SecureKeyValueStore) {
     private val listProfileAdapter = moshi.adapter<List<StoredG2RayProfile>>(
         Types.newParameterizedType(List::class.java, StoredG2RayProfile::class.java)
     )
+    private val syncAdapter = moshi.adapter<Map<String, SyncBinding>>(
+        Types.newParameterizedType(Map::class.java, String::class.java, SyncBinding::class.java)
+    )
+    private var bindings: Map<String, SyncBinding> = emptyMap()
+    private val _pairedIds = MutableStateFlow<Set<String>>(emptySet())
+    internal val pairedIds = _pairedIds.asStateFlow()
     private val selectionAdapter = moshi.adapter(ActiveSelection::class.java)
     private val controlPlaneAdapter = moshi.adapter(WorkerControlPlane::class.java)
 
@@ -146,6 +154,10 @@ class AccountRepository(private val store: SecureKeyValueStore) {
 
             // Publish only a fully parsed canonical snapshot. A failed reload
             // must not replace part of the last known good in-memory state.
+            val rawSync = store.getString("config_sync_json", null)
+            bindings = if (rawSync == null) emptyMap() else syncAdapter.fromJson(rawSync).orEmpty()
+                .filter { (id, binding) -> loadedAccounts.any { it.id == id && it.codespaceName == binding.space } }
+            _pairedIds.value = bindings.keys
             _accounts.value = loadedAccounts
             _apiKeys.value = loadedApiKeys
             _profiles.value = loadedProfiles
@@ -160,51 +172,84 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         }
     }
 
-    private fun saveData() {
-        check(!writesBlockedByLoadError) {
-            _loadError.value ?: "Saved account data failed to load; refusing to overwrite it."
-        }
-        store.putStrings(
-            linkedMapOf(
-                "accounts_json" to listAccountAdapter.toJson(_accounts.value),
-                "api_keys_json" to listApiKeyAdapter.toJson(_apiKeys.value),
-                "profiles_json" to listProfileAdapter.toJson(_profiles.value),
-                "active_selection_json" to selectionAdapter.toJson(_activeSelection.value),
-                "worker_control_plane_json" to _workerControlPlane.value?.let(controlPlaneAdapter::toJson),
-                "schema_version" to "1"
-            )
-        )
-    }
-
     private fun commitState(
         accounts: List<G2RayAccount> = _accounts.value,
         apiKeys: List<G2RayApiKey> = _apiKeys.value,
         profiles: List<StoredG2RayProfile> = _profiles.value,
         selection: ActiveSelection = _activeSelection.value,
-        workerControlPlane: WorkerControlPlane? = _workerControlPlane.value
+        workerControlPlane: WorkerControlPlane? = _workerControlPlane.value,
+        sync: Map<String, SyncBinding> = bindings
     ) {
-        val previousAccounts = _accounts.value
-        val previousApiKeys = _apiKeys.value
-        val previousProfiles = _profiles.value
-        val previousSelection = _activeSelection.value
-        val previousWorkerControlPlane = _workerControlPlane.value
-
+        check(!writesBlockedByLoadError) {
+            _loadError.value ?: "Saved account data failed to load; refusing to overwrite it."
+        }
+        val next = sync.filter { (id, pair) -> accounts.any { it.id == id && it.codespaceName == pair.space } }
+            .mapValues { (id, pair) ->
+                if (profiles === _profiles.value || pair !== bindings[id]) pair else {
+                    val ids = profiles.filter { it.accountId == id }.map { it.id }.toSet()
+                    val previous = _profiles.value.filter { it.accountId == id }
+                    if (previous.any { it.id !in ids }) pair.withoutValidator(pair.managedIds.filter { it in ids })
+                    else pair
+                }
+            }
+        // Never publish a partial pairing, even when the keystore rejects a write.
+        val changes = linkedMapOf(
+            "accounts_json" to listAccountAdapter.toJson(accounts),
+            "api_keys_json" to listApiKeyAdapter.toJson(apiKeys),
+            "profiles_json" to listProfileAdapter.toJson(profiles),
+            "active_selection_json" to selectionAdapter.toJson(selection),
+            "worker_control_plane_json" to workerControlPlane?.let(controlPlaneAdapter::toJson),
+            "schema_version" to "1"
+        )
+        if (next != bindings) changes["config_sync_json"] = next.takeIf { it.isNotEmpty() }?.let(syncAdapter::toJson)
+        store.putStrings(changes)
+        bindings = next
+        _pairedIds.value = next.keys
         _accounts.value = accounts
         _apiKeys.value = apiKeys
         _profiles.value = profiles
         _activeSelection.value = selection
         _workerControlPlane.value = workerControlPlane
+    }
 
-        try {
-            saveData()
-        } catch (e: Exception) {
-            _accounts.value = previousAccounts
-            _apiKeys.value = previousApiKeys
-            _profiles.value = previousProfiles
-            _activeSelection.value = previousSelection
-            _workerControlPlane.value = previousWorkerControlPlane
-            throw e
+    @Synchronized internal fun pairing(id: String) = bindings[id]
+
+    @Synchronized internal fun setAutomaticSync(id: String, enabled: Boolean) {
+        val p = checkNotNull(bindings[id])
+        commitState(sync = bindings + (id to SyncBinding(p.space, p.port, p.secret, p.etag, p.managedIds, enabled)))
+    }
+
+    @Synchronized internal fun unpair(id: String) {
+        commitState(sync = bindings - id)
+    }
+
+    @Synchronized internal fun applySync(plan: SyncPlan, automatic: Boolean) {
+        val id = plan.accountId
+        val current = _profiles.value
+        val local = current.filter { it.accountId == id }
+        check(bindings[id] === plan.previous &&
+            _accounts.value.any { it.id == id && it.codespaceName == plan.pair.space } &&
+            plan.base == local.associate { it.id to it.rawUri }) { "Pairing or profiles changed. Refresh the preview." }
+        val kept = local.filterNot { it.id in plan.retire }.map { plan.replacements[it.id] ?: it }
+        val after = (kept + plan.added).toMutableList()
+        check(after.isNotEmpty())
+        if (after.none { it.isDefault } && after.first().id in plan.managed) {
+            after[0] = after.first().copy(isDefault = true)
         }
+        val selection = _activeSelection.value
+        val nextSelection = if (selection.accountId == id &&
+            (selection.profileId == null || selection.profileId in plan.retire)
+        ) selection.copy(profileId = after.first().id) else selection
+        val accounts = _accounts.value.map { account ->
+            if (account.id == id && account.lastSelectedProfileId in plan.retire)
+                account.copy(lastSelectedProfileId = after.first().id) else account
+        }
+        val pair = plan.pair
+        val binding = SyncBinding(pair.space, pair.port, pair.secret, plan.etag, plan.managed, automatic)
+        val byId = after.associateBy { it.id }
+        val merged = current.mapNotNull { if (it.accountId == id) byId[it.id] else it } +
+            after.filter { it.id !in plan.base }
+        commitState(accounts = accounts, profiles = merged, selection = nextSelection, sync = bindings + (id to binding))
     }
 
     @Synchronized

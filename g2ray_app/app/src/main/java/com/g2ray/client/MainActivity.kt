@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        viewModel.configSync.refreshActiveIfDue()
         // Re-check a tunnel after the user returns from another app. The
         // foreground service remains the owner of recovery; this only asks it
         // to verify the existing live route and repair it if necessary.

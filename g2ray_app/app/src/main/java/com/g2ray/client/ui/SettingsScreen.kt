@@ -308,7 +308,14 @@ fun AccountsScreen(
                     color = if (controlPlane == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 standbyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                val paired by viewModel.repository.pairedIds.collectAsStateWithLifecycle()
+                if (paired.isNotEmpty()) {
+                    OutlinedButton(onClick = { paired.forEach { viewModel.configSync.fetch(it) } }) {
+                        Text("Sync all paired accounts")
+                    }
+                }
                 accounts.forEach { account ->
+                    if (account.id in paired) ConfigSyncPanel(viewModel, account.id, account.displayName)
                     val isActive = account.id == activeSelection.accountId
                     val accountProfs = profiles.filter { it.accountId == account.id }
                     val isStandby = account.id == standbyAccountId
@@ -933,6 +940,7 @@ fun ProfilesScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    ConfigSyncPanel(viewModel, accountId)
                     Text("No VLESS profiles configured.", style = MaterialTheme.typography.bodyLarge)
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(onClick = onImportProfile) {
@@ -949,6 +957,7 @@ fun ProfilesScreen(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                ConfigSyncPanel(viewModel, accountId)
                 accountProfiles.forEach { profile ->
                     val isActive = profile.id == activeSelection.profileId
                     val delayState = delayStates[profile.id]
@@ -1100,12 +1109,21 @@ fun ProfileImportScreen(
             onImported(imported)
         }
     }
+    fun parseOrPair() {
+        if (inputText.trim().startsWith(com.g2ray.client.network.SyncPair.PREFIX)) {
+            viewModel.configSync.fetch(targetAccountId, inputText)
+            inputText = ""
+            statusMessage = ""
+        } else {
+            drafts.parse(draft)
+        }
+    }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { scanned ->
             if (scanned.length <= 1_000_000) {
                 inputText = scanned
                 parseResults = emptyList()
-                drafts.parse(draft)
+                parseOrPair()
             } else statusMessage = "Scanned config is too large."
         }
     }
@@ -1187,17 +1205,18 @@ fun ProfileImportScreen(
             if (targetAccount == null) {
                 Text("Choose a saved Codespace before importing.", color = MaterialTheme.colorScheme.error)
             }
+            ConfigSyncPanel(viewModel, targetAccountId)
             if (statusMessage.isNotEmpty() && parseResults.isEmpty()) {
                 Text(statusMessage, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
             }
             if (parseResults.isEmpty()) {
                 Text(
-                    "Paste a raw VLESS URI, messy text that contains VLESS links, a multi-line list, or a Base64-encoded subscription.",
+                    "VLESS links, subscription text, all-config QR or a private pairing code.",
                     style = MaterialTheme.typography.bodyMedium
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { drafts.parse(draft) }, enabled = inputText.isNotBlank() && !parsing && !importing) {
+                    Button(onClick = { parseOrPair() }, enabled = inputText.isNotBlank() && !parsing && !importing) {
                         Text(if (parsing) "Parsing..." else "Parse Configs")
                     }
                     OutlinedButton(onClick = {
@@ -1217,7 +1236,10 @@ fun ProfileImportScreen(
                             statusMessage = ""
                         } else statusMessage = "Import text is too large; use a smaller bundle."
                     },
-                    label = { Text("Subscription Text / VLESS URI") },
+                    label = { Text("Subscription, VLESS or pairing code") },
+                    visualTransformation = if (inputText.trim().startsWith("g2ray://pair/"))
+                        androidx.compose.ui.text.input.PasswordVisualTransformation()
+                    else androidx.compose.ui.text.input.VisualTransformation.None,
                     modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp),
                     minLines = 4,
                     maxLines = 8,

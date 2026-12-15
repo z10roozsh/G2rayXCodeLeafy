@@ -3,6 +3,7 @@ package com.g2ray.client.vpn
 import com.g2ray.client.model.StoredG2RayProfile
 import com.g2ray.client.network.RouteMeasurementContext
 import kotlinx.coroutines.Dispatchers
+import okhttp3.EventListener
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -63,6 +64,12 @@ class SocksRoutePerformanceProbe(
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
+            .apply {
+                if (DiagnosticEvents.isEnabled()) eventListenerFactory { call ->
+                    call.request().tag(VpnProbeTimingTrace::class.java)?.listenerFor("socks_download")
+                        ?: EventListener.NONE
+                }
+            }
             .callTimeout(12, TimeUnit.SECONDS)
             .build()
         try {
@@ -73,28 +80,9 @@ class SocksRoutePerformanceProbe(
                 .header("Cache-Control", "no-store")
                 .build()
             val downloadStarted = System.nanoTime()
-            val context = currentCoroutineContext()
-            val downloaded = executeCancellable(client.newCall(downloadRequest)) { response ->
-                if (response.code != 200) {
-                    throw IllegalStateException("Download probe returned HTTP ${response.code}")
-                }
-                val body = response.body ?: throw IllegalStateException("Download probe returned no body")
-                check(body.contentLength() <= downloadBytes) { "Download probe exceeded $downloadBytes bytes" }
-                val input = body.byteStream()
-                val buffer = ByteArray(32 * 1024)
-                var total = 0L
-                while (total < downloadBytes) {
-                    context.ensureActive()
-                    val read = input.read(buffer, 0, minOf(buffer.size, downloadBytes - total.toInt()))
-                    if (read < 0) break
-                    total += read
-                }
-                if (total == downloadBytes.toLong()) {
-                    context.ensureActive()
-                    check(input.read() == -1) { "Download probe exceeded $downloadBytes bytes" }
-                }
-                total
-            }
+            val downloaded = measuredDownload(
+                client, downloadRequest, ProbeTarget.SOCKS, downloadBytes, DiagnosticEvents.isEnabled()
+            ) { DiagnosticEvents.recordSample(it) }
             val downloadElapsed = System.nanoTime() - downloadStarted
             if (downloaded != downloadBytes.toLong()) {
                 throw IllegalStateException("Download probe ended early after $downloaded bytes")

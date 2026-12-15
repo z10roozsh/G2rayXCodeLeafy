@@ -71,6 +71,50 @@ Blocked with a configuration error. Import or select a matching config, then
 use Retry VPN. Old links remain saved for repair; explicitly bound custom
 fronts without a recognized origin remain compatible, not authenticated.
 
+### Quick connection check
+
+With G2Ray connected, open **Settings > Connection settings > Check connection**.
+This one-off check runs two requests per destination through the current Android
+VPN network, including two 256 KiB test bodies. It does not inspect browsing,
+change a route, start a workspace or turn on event logging. Copy timings to
+compare a fast and slow run on the same route and carrier. A reused sample
+requires actual connection reuse. A missing phase is shown as a dash, not zero.
+Times are from the client's perspective; FakeDNS and proxy negotiation can
+move real upstream work into TLS or the header wait. A partial HTTP 200 is not
+a completed download. A direct routing rule may suppress the download test.
+
+### Optional paired config refresh
+
+The regular all-config QR and manual import still work offline. Config sync is
+off by default and does not use a GitHub API key. Use this only on a trusted
+development workspace with a current schema-2 export and standard origins
+(XHTTP 443, WebSocket 8443). Custom fronts remain manual.
+
+1. In the workspace run `bash g2ray.sh --config-sync enable`. This creates a
+   private key under data and verifies a loopback listener on port 8088.
+   `--config-sync status` checks the listener. To change the port, set
+   `G2RAY_SYNC_PORT` consistently for these commands and future starts.
+2. No port is published by this command. For remote phone testing, the matching
+   HTTPS forwarded port must reach this process without a GitHub login redirect.
+   Making a port public exposes the handler to the internet. Only opt in on a
+   workspace you control; check the listener and remove forwarding after testing.
+3. In a private terminal run `bash g2ray.sh --config-sync pair`. The QR and URI
+   grant read access to configs. Never post them, share a screenshot or put
+   them in a repository. In the matching saved account's **Configs > Import**
+   scan the QR or paste the code and tap **Parse Configs**. Check the workspace,
+   ports and counts. Disconnect before applying changes and tap **Apply sync**.
+4. **Auto-sync new configs on app open** is optional. It checks only the
+   selected paired account, at most once per 15 minutes within the process,
+   without waking sleeping workspaces. It can add new profiles when settings
+   are writable. During an active tunnel or for replacements/removals it stages
+   a review instead. Use **Sync account** in Configs or **Sync all paired accounts**
+   in Settings for a manual refresh. Staged results stay in memory only.
+5. **Unpair** forgets the phone's pairing and leaves its routes intact.
+   `bash g2ray.sh --config-sync rotate` revokes the old code (pair again).
+   `bash g2ray.sh --config-sync disable` revokes access and stops the local
+   listener; remove the port forwarding separately. Enabled sync resumes on
+   subsequent successful headless starts.
+
 ### Blocking traffic outside the VPN
 
 Start VPN hands connection ownership to the service immediately, without a

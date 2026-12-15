@@ -34,5 +34,6 @@ data class AppConnectionState(
     val activeVpnEngine: ActiveVpnEngine? = null,
     val tunnelTrafficSource: TunnelTrafficSource = TunnelTrafficSource.Unavailable,
     val alwaysOnVpn: Boolean? = null,
-    val blockConnectionsWithoutVpn: Boolean? = null
+    val blockConnectionsWithoutVpn: Boolean? = null,
+    val usingStandby: Boolean = false
 )

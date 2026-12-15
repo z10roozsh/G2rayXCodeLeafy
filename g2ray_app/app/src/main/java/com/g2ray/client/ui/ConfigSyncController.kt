@@ -1,0 +1,139 @@
+package com.g2ray.client.ui
+
+import android.os.SystemClock
+import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.network.ConfigSync
+import kotlinx.coroutines.sync.withPermit
+import com.g2ray.client.network.SyncPair
+import com.g2ray.client.network.SyncPlan
+import com.g2ray.client.network.SyncResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+internal data class SyncView(
+    val message: String,
+    val plan: SyncPlan? = null,
+    val busy: Boolean = false,
+    val error: Boolean = false
+)
+
+internal class ConfigSyncController(
+    private val repository: AccountRepository,
+    private val scope: CoroutineScope,
+    private val client: ConfigSync = ConfigSync(),
+    private val writable: () -> Boolean
+) {
+    private val _results = MutableStateFlow<Map<String, SyncView>>(emptyMap())
+    val results = _results.asStateFlow()
+    private val jobs = mutableMapOf<String, Job>()
+    private val lastCheck = mutableMapOf<String, Long>()
+    private val permits = kotlinx.coroutines.sync.Semaphore(2)
+
+    private fun show(id: String, result: SyncView) {
+        _results.update { it + (id to result) }
+    }
+
+    fun clear(id: String) {
+        jobs.remove(id)?.cancel()
+        _results.update { it - id }
+    }
+
+    fun refreshActiveIfDue() {
+        val id = repository.activeSelection.value.accountId ?: return
+        if (repository.pairing(id)?.automatic != true || results.value[id]?.plan != null) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastCheck[id]?.let { now - it in 0 until 15 * 60_000L } == true) return
+        fetch(id, automatic = true)
+    }
+
+    fun fetch(id: String, code: String? = null, automatic: Boolean = false) {
+        if (jobs[id]?.isActive == true || results.value[id]?.plan != null) return
+        val previous = repository.pairing(id)
+        val pair = try {
+            if (code != null) SyncPair.parse(code) else previous?.pair() ?: return
+        } catch (_: Exception) {
+            show(id, SyncView("Invalid pairing code.", error = true))
+            return
+        }
+        val account = repository.accounts.value.firstOrNull { it.id == id }
+        if (account?.codespaceName != pair.space || !account.enabled) {
+            show(id, SyncView("Choose the matching enabled Codespace.", error = true))
+            return
+        }
+        val before = repository.profiles.value.filter { it.accountId == id }
+        val etag = if (code == null && before.isNotEmpty()) previous?.etag else null
+        show(id, SyncView("Checking configs...", busy = true))
+        lastCheck[id] = SystemClock.elapsedRealtime()
+        jobs[id] = scope.launch {
+            try {
+                val result = permits.withPermit { client.fetch(pair, etag) }
+                currentCoroutineContext().ensureActive()
+                if (repository.pairing(id) !== previous ||
+                    repository.accounts.value.none { it.id == id && it.enabled && it.codespaceName == pair.space }) {
+                    show(id, SyncView("Account changed. Check again.", error = true))
+                    return@launch
+                }
+                when (result) {
+                    is SyncResult.Status -> show(id, SyncView(result.text, error = result != SyncResult.Status.Current))
+                    is SyncResult.Bundle -> {
+                        val plan = withContext(Dispatchers.Default) { SyncPlan.stage(id, previous, pair, before, result) }
+                        if (automatic && plan.additive && writable()) {
+                            withContext(Dispatchers.IO) { repository.applySync(plan, true) }
+                            show(id, SyncView("Auto-sync: ${plan.summary}"))
+                        } else {
+                            show(id, SyncView(plan.summary, plan))
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                show(id, SyncView("Could not complete sync. Check account and storage.", error = true))
+            }
+        }
+    }
+
+    fun apply(id: String, plan: SyncPlan, automatic: Boolean) {
+        if (results.value[id]?.plan !== plan || jobs[id]?.isActive == true) return
+        if (!writable()) {
+            show(id, SyncView("Stop VPN and finish other operations before applying.", plan, error = true))
+            return
+        }
+        save(id, "Saved: ${plan.summary}") { repository.applySync(plan, automatic) }
+    }
+
+    fun unpair(id: String) {
+        clear(id)
+        save(id, "Pairing removed. Saved configs kept.") { repository.unpair(id) }
+    }
+
+    fun setAutomatic(id: String, enabled: Boolean) {
+        save(id, if (enabled) "Automatic refresh on." else "Automatic refresh off.") {
+            repository.setAutomaticSync(id, enabled)
+        }
+    }
+
+    private fun save(id: String, message: String, action: () -> Unit) {
+        if (jobs[id]?.isActive == true) return
+        show(id, SyncView("Saving...", busy = true))
+        jobs[id] = scope.launch {
+            try {
+                withContext(Dispatchers.IO) { action() }
+                show(id, SyncView(message))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                show(id, SyncView("Could not save. Refresh and check storage.", error = true))
+            }
+        }
+    }
+}

@@ -69,6 +69,49 @@ import retrofit2.Response
 ])
 class G2RayVpnServiceStartupTest {
     @Test
+    fun earlyRefusalKeepsTheCoreForAHealthyObserverBackup() = runTest {
+        checkObserverStartup(backupReady = true)
+    }
+
+    @Test
+    fun allRefusedObserversStillReturnRouteFailureAfterOneConfirmation() = runTest {
+        checkObserverStartup(backupReady = false)
+    }
+
+    private suspend fun TestScope.checkObserverStartup(backupReady: Boolean) {
+        var socksChecks = 0
+        withRejectedConfigService(runningRouteProbe = RunningRouteProbe {
+            socksChecks++
+            RunningRouteResult(false, "selected edge refused")
+        }) { service, tun, bridge ->
+            val repository = AccountRepository(InMemorySecureStore())
+            val account = repository.addAccount("Fixture", "", "fixture-space")
+            val backup = profile("1.1.1.1")
+            repository.importProfile(account.id, "Sibling", backup.rawUri, backup)
+            setField(service, "accountRepository\$delegate", lazyOf(repository))
+            setField(service, "activeAccountId", account.id)
+            setField(service, "seamlessFailoverEnabled", true)
+            bridge.rejectedAddresses = emptySet()
+            var probes = 0
+            setField(service, "fullVpnDataPathProbe", object : VpnDataPathProbe {
+                override suspend fun probe(): RunningRouteResult {
+                    probes++
+                    return if (probes > 1 && backupReady) RunningRouteResult(true)
+                    else RunningRouteResult(false, "selected edge refused")
+                }
+            })
+
+            val result = invokeRoute(service, "startEngineAndVerify", profile("8.8.8.8"), tun,
+                ActiveVpnEngine.XrayNative, 0L, null)
+            assertEquals(2, probes)
+            assertEquals(1, socksChecks)
+            assertEquals(1, bridge.starts)
+            assertEquals(backupReady, result.success)
+            assertEquals(if (backupReady) RouteFailureScope.None else RouteFailureScope.XrayRoute, result.failureScope)
+        }
+    }
+
+    @Test
     fun nativeStartupConfirmsThePacketPathWithoutRestartingHealthyCore() = runTest {
         withRejectedConfigService(runningRouteProbe = RunningRouteProbe { RunningRouteResult(true) }) { service, tun, bridge ->
             bridge.rejectedAddresses = emptySet()

@@ -350,6 +350,8 @@ class G2RayVpnService : VpnService() {
         // but keep local socket/core failures immediate.
         private const val ACTIVE_STALL_CONFIRM_DELAY_MS = 2_000L
         private const val MAX_LOCAL_ROUTE_RECOVERY_ATTEMPTS = 1
+        private const val OBSERVER_STARTUP_WINDOW_MS = 5_000L
+        private const val OBSERVER_CONFIRM_DELAY_MS = 750L
         private const val PRE_WAKE_ALTERNATIVE_ATTEMPTS = 1
         private const val MAX_BACKUP_ROUTE_CANDIDATES = 6
         private const val WORKER_ROUTE_RECOVERY_TIMEOUT_MS = 3 * 60 * 1000L
@@ -2530,28 +2532,40 @@ class G2RayVpnService : VpnService() {
             xrayRoute = xrayRoute,
             dialerFailure = SocketProtector.consumeDialerFailure()
         )
+        // Until the first asynchronous leastPing result, both TUN and SOCKS
+        // can hit the same refused fallback. Restarting loses that in-flight
+        // measurement. Give a multi-edge core one fresh proof, never a pass.
+        val observerRetry = runtimeProfiles.size > 1 && diagnosed.failureScope == RouteFailureScope.XrayRoute &&
+            fullPath.retryAllowed && xrayRoute.retryAllowed &&
+            !shouldRecoverImmediatelyForLocalSocksFailure(xrayRoute.error) &&
+            SystemClock.elapsedRealtime() - fullPathStartedAt < OBSERVER_STARTUP_WINDOW_MS - OBSERVER_CONFIRM_DELAY_MS
         if (
-            shouldConfirmNativeStartupPacketFailure(engine, diagnosed) &&
+            (observerRetry || shouldConfirmNativeStartupPacketFailure(engine, diagnosed)) &&
             isTunnelCurrent(lifecycleToken, tun) && core.state.value == TunnelCoreState.Connected &&
             routeNetworkIsCurrent(resolutionNetworkGeneration)
         ) {
-            // A newly usable SOCKS path can outlive the first TUN/TLS timeout.
-            // Require one fresh full-device proof before replacing this core.
             val confirmationStartedAt = SystemClock.elapsedRealtime()
+            if (observerRetry) delay(OBSERVER_CONFIRM_DELAY_MS)
             fullVpnDataPathProbe.reset()
             currentCoroutineContext().ensureActive()
             if (!isTunnelCurrent(lifecycleToken, tun) || !routeNetworkIsCurrent(resolutionNetworkGeneration)) {
                 return RunningRouteResult(false, "VPN lifecycle or physical network changed during startup confirmation",
                     failureScope = RouteFailureScope.DialerBinding)
             }
-            val confirmed = fullVpnDataPathProbe.probe()
-            logStartupPhase("startup_packet_confirm", engine, confirmationStartedAt, confirmed.success)
+            val confirmed = if (observerRetry) {
+                val remaining = OBSERVER_STARTUP_WINDOW_MS - (SystemClock.elapsedRealtime() - fullPathStartedAt)
+                withTimeoutOrNull(minOf(remaining, 2_500L)) { fullVpnDataPathProbe.probe() }
+            } else fullVpnDataPathProbe.probe()
+            logStartupPhase(if (observerRetry) "startup_observer_confirm" else "startup_packet_confirm",
+                engine, confirmationStartedAt, confirmed?.success == true)
             currentCoroutineContext().ensureActive()
             if (!isTunnelCurrent(lifecycleToken, tun) || !routeNetworkIsCurrent(resolutionNetworkGeneration)) {
                 return RunningRouteResult(false, "VPN lifecycle or physical network changed during startup confirmation",
                     failureScope = RouteFailureScope.DialerBinding)
             }
-            diagnosed = classifyVpnRouteHealth(confirmed, xrayRoute, SocketProtector.consumeDialerFailure())
+            if (confirmed != null) {
+                diagnosed = classifyVpnRouteHealth(confirmed, xrayRoute, SocketProtector.consumeDialerFailure())
+            }
         }
         if (!diagnosed.success && diagnosed.failureScope == RouteFailureScope.PacketEngine && engine == ActiveVpnEngine.Hev) {
             stopActivePacketEngine()

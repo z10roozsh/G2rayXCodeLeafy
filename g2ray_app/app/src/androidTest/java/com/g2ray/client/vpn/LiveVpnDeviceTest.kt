@@ -601,10 +601,21 @@ class LiveVpnDeviceTest {
         val settings = prefs.readSettings()
         require(settings.seamlessFailoverEnabled && settings.mode == engineFromTestArgument(args.getString("engine")))
         val selected = saved.single { it.id == selection.profileId && it.accountId == selection.accountId }
-        val source = VlessUriParser.parse(selected.rawUri).getOrThrow()
+        val selectedProfile = VlessUriParser.parse(selected.rawUri).getOrThrow()
         val expected = requireNotNull(args.getString("expectedCodespace"))
+        val local = saved.filter { it.accountId == selected.accountId }
+        val binding = repo.pairing(selected.accountId)
+        val paired = args.getString("pairedEdge") == "true"
+        val source = if (paired) {
+            require(binding != null && binding.space == expected)
+            val base = VlessUriParser.semanticRouteKey(selectedProfile.copy(xhttpExtraJson = null))
+            local.filter { it.id in binding.managedIds }.map { VlessUriParser.parse(it.rawUri).getOrThrow() }
+                .single { it.xhttpExtraJson != null && VlessUriParser.semanticRouteKey(it.copy(xhttpExtraJson = null)) == base }
+        } else selectedProfile
+        report("event=live_edge_setup saved=${saved.size} local=${local.size} managed=${binding?.managedIds?.size} " +
+            "paired_variant=$paired automatic=${binding?.automatic}")
         assertExpectedDirectWake(app, expected, selected.accountId, source)
-        val eligible = saved.filter { it.accountId == selected.accountId }.mapNotNull {
+        val eligible = local.mapNotNull {
             VlessUriParser.parse(it.rawUri).getOrNull()
         }.filter {
             CodespaceProfileIdentity.matches(it, expected) && VlessUriParser.isUsablePublicIpv4(it.address) &&
@@ -614,20 +625,31 @@ class LiveVpnDeviceTest {
         val cm = app.getSystemService(ConnectivityManager::class.java)
         require(cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false)
         require(ConnectionCheck.canCheckDownload(settings.routingPolicy))
+        var completed = false
+        val fault = LivePrimaryFailure(source, eligible)
         try {
-            LivePrimaryFailure(source.address, eligible).use { fault ->
+            fault.use {
                 runLiveTest(phaseComparison = true, primaryFailure = fault, acceptanceCheck = { _, _ ->
                     fault.verify(requireNotNull(SocketProtector.vpnService), source)
                     report("event=live_edge_failure verified=true compatible=${eligible.size} " +
                         "loaded=${fault.loaded} rejected=${fault.rejected.get()} core_starts=1")
                 })
             }
+            completed = true
         } finally {
-            check(repo.activeSelection.value == selection && prefs.readSettings() == settings &&
-                repo.profiles.value.associate { it.id to it.rawUri } == saved.associate { it.id to it.rawUri }) {
+            val current = prefs.readSettings()
+            val after = repo.profiles.value
+            val selectionSame = repo.activeSelection.value == selection
+            val profilesSame = after.associate { it.id to (it.accountId to it.rawUri) } ==
+                saved.associate { it.id to (it.accountId to it.rawUri) }
+            report("event=live_edge_preservation before=${saved.size} after=${after.size} " +
+                "profiles_unchanged=$profilesSame selection_unchanged=$selectionSame " +
+                "routing_unchanged=${current.routingPolicy == settings.routingPolicy} settings_unchanged=${current == settings} " +
+                "loaded=${fault.loaded} rejected=${fault.rejected.get()} core_starts=${fault.starts.get()}")
+            // Preserve the original assertion if traffic or route verification already failed.
+            if (completed) check(selectionSame && current == settings && profilesSame) {
                 "Saved selection, profiles or settings changed during failure test"
             }
-            report("event=live_edge_preservation profiles=${saved.size} selection_unchanged=true settings_unchanged=true")
         }
     }
 
@@ -1672,7 +1694,7 @@ class LiveVpnDeviceTest {
         }
         val factors = Regex("ablate-(60000|1000000)-(10|30)-(0|20)").matchEntire(tuning)
         val profile = when {
-            tuning == "saved" -> standbyControl?.profile ?: parsedProfile
+            tuning == "saved" -> primaryFailure?.source ?: standbyControl?.profile ?: parsedProfile
             tuning == "paired" && phaseComparison && comparing && transport == Transport.XHTTP -> {
                 val binding = requireNotNull(repository.pairing(savedProfile.accountId))
                 require(binding.space == expectedCodespace) { "Unexpected sync origin" }

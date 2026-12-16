@@ -15,12 +15,12 @@ import org.json.JSONObject
  * saved URI, the observatory, balancer, TLS settings or candidate selection.
  */
 internal class LivePrimaryFailure(
-    private val selected: String,
+    val source: G2RayProfile,
     private val compatible: Set<String>
 ) : Closeable {
     private val rejector = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     val rejected = AtomicInteger()
-    private val starts = AtomicInteger()
+    val starts = AtomicInteger()
     @Volatile var loaded = 0
         private set
     private val listener = thread(isDaemon = true, name = "G2Ray-test-refuse-edge") {
@@ -64,7 +64,7 @@ internal class LivePrimaryFailure(
                     route.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
                 }
                 val addresses = destinations.map { it.getString("address") }
-                check(addresses.first() == selected && addresses.distinct().size == addresses.size &&
+                check(addresses.first() == source.address && addresses.distinct().size == addresses.size &&
                     compatible.containsAll(addresses))
                 loaded = addresses.size
                 destinations.first().put("address", "127.0.0.1").put("port", rejector.localPort)

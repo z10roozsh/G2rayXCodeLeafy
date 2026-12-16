@@ -110,13 +110,16 @@ internal class ConfigSyncController(
         }
     }
 
-    fun apply(id: String, plan: SyncPlan, automatic: Boolean) {
+    fun apply(id: String, plan: SyncPlan, automatic: Boolean, keepRetired: Boolean = false) {
         if (results.value[id]?.plan !== plan || jobs[id]?.isActive == true) return
         if (!writable()) {
             show(id, SyncView("Stop VPN and finish other operations before applying.", plan, error = true))
             return
         }
-        save(id, "Saved: ${plan.summary}") { repository.applySync(plan, automatic) }
+        val keep = keepRetired && plan.retire.isNotEmpty()
+        val accepted = if (keep) plan.keepingRetiredAsManual() else plan
+        val note = if (keep) " / Kept as manual ${plan.retire.size}" else ""
+        save(id, "Saved: ${accepted.summary}$note") { repository.applySync(accepted, automatic) }
     }
 
     fun unpair(id: String) {

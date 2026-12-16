@@ -27,13 +27,20 @@ internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = nu
         if (plan != null) {
             var auto by remember(plan) { mutableStateOf(binding?.automatic == true) }
             Text("${plan.pair.space} : ${plan.pair.port}  /  ${plan.ports}")
+            var keepRetired by remember(plan) { mutableStateOf(false) }
             if (!plan.additive) Text("Only previously synced configs will be updated or retired.")
+            if (plan.retire.isNotEmpty()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = keepRetired, onCheckedChange = { keepRetired = it })
+                    Text("Keep retired configs as manual (${plan.retire.size})")
+                }
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = auto, onCheckedChange = { auto = it })
                 Text("Auto-sync new configs on app open")
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { sync.apply(id, plan, auto) }) { Text("Apply sync") }
+                Button(onClick = { sync.apply(id, plan, auto, keepRetired) }) { Text("Apply sync") }
                 TextButton(onClick = { sync.clear(id) }) { Text("Cancel") }
             }
         } else if (binding != null && label == null) {

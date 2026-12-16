@@ -22,6 +22,14 @@ internal class SyncPlan(
     val additive get() = retire.isEmpty() && replacements.isEmpty()
     val summary get() = "Added ${added.size} / Updated ${replacements.size} / Retired ${retire.size} / Unchanged $unchanged"
 
+    // The next binding already excludes retirements. Keeping the rows without
+    // re-adding their IDs to managed makes them ordinary manual profiles.
+    fun keepingRetiredAsManual(): SyncPlan {
+        check(retire.isNotEmpty() && managed.none { it in retire })
+        return SyncPlan(accountId, previous, pair, base, added, replacements, emptySet(),
+            unchanged, ports, managed, etag)
+    }
+
     companion object {
         fun stage(
             accountId: String, previous: SyncBinding?, pair: SyncPair,

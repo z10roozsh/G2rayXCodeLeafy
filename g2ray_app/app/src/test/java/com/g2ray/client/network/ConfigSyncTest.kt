@@ -145,6 +145,44 @@ class ConfigSyncTest {
         assertNull(store.getString("config_sync_json"))
     }
 
+    @Test fun keepingRetiredConfigsPreservesSelectionAndDoesNotRestageRetirements() {
+        repo.applySync(plan("/a", "/b"), true)
+        val before = repo.profiles.value
+        repo.selectProfile(before.first().id)
+        val selection = repo.activeSelection.value
+        val pending = plan("/b")
+        val keep = pending.keepingRetiredAsManual()
+        assertEquals(setOf(before.first().id), pending.retire)
+        assertTrue(keep.retire.isEmpty())
+        repo.applySync(keep, true)
+
+        val reloaded = AccountRepository(store)
+        assertEquals(before, reloaded.profiles.value)
+        assertEquals(selection, reloaded.activeSelection.value)
+        val pairing = reloaded.pairing(id)!!
+        assertTrue(pairing.automatic)
+        assertEquals(etag, pairing.etag)
+        assertEquals(listOf(before.last().id), pairing.managedIds)
+        assertTrue(plan("/b").additive)
+        repo.applySync(plan("/b", "/a"), true)
+        assertEquals(listOf(before.last().id), repo.pairing(id)!!.managedIds)
+        assertEquals(before, repo.profiles.value)
+    }
+
+    @Test fun keepingRetiredDoesNotSuppressUpdatesOrBypassStalePreviewGuard() {
+        repo.applySync(plan("/a", "/b"), false)
+        val before = repo.profiles.value
+        val keep = plan("/new").keepingRetiredAsManual()
+        assertEquals(1, keep.replacements.size)
+        assertFalse(keep.additive)
+        repo.applySync(keep, false)
+        assertEquals("/new", repo.profiles.value.first().path)
+        assertEquals(before.last(), repo.profiles.value.last())
+        assertEquals(listOf(before.first().id), repo.pairing(id)!!.managedIds)
+        assertTrue(runCatching { repo.applySync(keep, true) }.isFailure)
+        assertFalse(repo.pairing(id)!!.automatic)
+    }
+
     @Test fun retiringSelectedManagedProfileOnlyChoosesAnExistingReplacement() {
         repo.applySync(plan("/a", "/b"), false)
         val first = repo.profiles.value.first()

@@ -84,8 +84,10 @@ internal class LivePrimaryFailure(
 
     override fun close() {
         rejector.close()
-        listener.join(1_000)
-        manager?.let { bridgeField.set(it, original) }
+        try {
+            listener.join(1_000)
+        } finally {
+            manager?.let { bridgeField.set(it, original) }
+        }
     }
 }
-

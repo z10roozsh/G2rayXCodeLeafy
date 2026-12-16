@@ -30,12 +30,13 @@ internal class ConfigSyncController(
     private val repository: AccountRepository,
     private val scope: CoroutineScope,
     private val client: ConfigSync = ConfigSync(),
+    private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val writable: () -> Boolean
 ) {
     private val _results = MutableStateFlow<Map<String, SyncView>>(emptyMap())
     val results = _results.asStateFlow()
     private val jobs = mutableMapOf<String, Job>()
-    private val lastCheck = mutableMapOf<String, Long>()
+    private val nextCheck = mutableMapOf<String, Long>()
     private val permits = kotlinx.coroutines.sync.Semaphore(2)
 
     private fun show(id: String, result: SyncView) {
@@ -50,13 +51,16 @@ internal class ConfigSyncController(
     fun refreshActiveIfDue() {
         val id = repository.activeSelection.value.accountId ?: return
         if (repository.pairing(id)?.automatic != true || results.value[id]?.plan != null) return
-        val now = SystemClock.elapsedRealtime()
-        if (lastCheck[id]?.let { now - it in 0 until 15 * 60_000L } == true) return
+        if (elapsedMs() < (nextCheck[id] ?: 0L)) return
         fetch(id, automatic = true)
     }
 
     fun fetch(id: String, code: String? = null, automatic: Boolean = false) {
-        if (jobs[id]?.isActive == true || results.value[id]?.plan != null) return
+        if (jobs[id]?.isActive == true) return
+        results.value[id]?.plan?.let { pending ->
+            if (!automatic) show(id, SyncView("${pending.summary}\nApply sync or Cancel before checking again.", pending))
+            return
+        }
         val previous = repository.pairing(id)
         val pair = try {
             if (code != null) SyncPair.parse(code) else previous?.pair() ?: return
@@ -72,7 +76,7 @@ internal class ConfigSyncController(
         val before = repository.profiles.value.filter { it.accountId == id }
         val etag = if (code == null && before.isNotEmpty()) previous?.etag else null
         show(id, SyncView("Checking configs...", busy = true))
-        lastCheck[id] = SystemClock.elapsedRealtime()
+
         jobs[id] = scope.launch {
             try {
                 val result = permits.withPermit { client.fetch(pair, etag) }
@@ -94,9 +98,13 @@ internal class ConfigSyncController(
                         }
                     }
                 }
+                // Slow or sleeping hosts get a short retry window, never a busy retry loop.
+                nextCheck[id] = elapsedMs() + if (result == SyncResult.Status.Unavailable) 60_000L else 15 * 60_000L
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
+                nextCheck[id] = elapsedMs() + 60_000L
                 show(id, SyncView("Could not complete sync. Check account and storage.", error = true))
             }
         }

@@ -228,7 +228,7 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         val current = _profiles.value
         val local = current.filter { it.accountId == id }
         check(bindings[id] === plan.previous &&
-            _accounts.value.any { it.id == id && it.codespaceName == plan.pair.space } &&
+            _accounts.value.any { it.id == id && it.enabled && it.codespaceName == plan.pair.space } &&
             plan.base == local.associate { it.id to it.rawUri }) { "Pairing or profiles changed. Refresh the preview." }
         val kept = local.filterNot { it.id in plan.retire }.map { plan.replacements[it.id] ?: it }
         val after = (kept + plan.added).toMutableList()

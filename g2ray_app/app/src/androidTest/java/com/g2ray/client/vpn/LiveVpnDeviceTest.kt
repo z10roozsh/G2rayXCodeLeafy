@@ -585,6 +585,32 @@ class LiveVpnDeviceTest {
     fun selectedProfileStartsWithSmallProbes() = runLiveTest(startupOnly = true)
 
     @Test
+    fun selectedProfileComparesConnectionPhases() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires explicit live comparison", args.getString("liveVpn") == "true" &&
+            args.getString("sameEdgeComparison") == "true" && args.getString("phaseComparison") == "true")
+        require(args.getString("smallProbesOnly") == "false")
+        val fastDns = requireNotNull(args.getString("probeFastDns")?.toBooleanStrictOrNull())
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val prefs = VpnEnginePreferences(app.secureStore)
+        val before = prefs.readSettings()
+        val selected = app.accountRepository.activeSelection.value
+        val profiles = app.accountRepository.profiles.value.toList()
+        try {
+            if (before.seamlessFailoverEnabled) prefs.setSeamlessFailoverEnabled(false)
+            if (fastDns != before.fastDnsEnabled) prefs.setFastDnsEnabled(fastDns)
+            check(prefs.isFastDnsEnabled() == fastDns)
+            runLiveTest(phaseComparison = true, transferOnly = true)
+        } finally {
+            if (before.seamlessFailoverEnabled) prefs.setSeamlessFailoverEnabled(true)
+            if (fastDns != before.fastDnsEnabled) prefs.setFastDnsEnabled(before.fastDnsEnabled)
+            assertTrue("Engine or routing settings changed", before == prefs.readSettings())
+            assertTrue("Saved selection or configs changed", selected == app.accountRepository.activeSelection.value &&
+                profiles == app.accountRepository.profiles.value)
+        }
+    }
+
+    @Test
     fun selectedProfileVerifiesSyntheticIntegrity() {
         assumeTrue("Requires explicit liveIntegrity=true",
             InstrumentationRegistry.getArguments().getString("liveIntegrity") == "true")
@@ -1545,6 +1571,7 @@ class LiveVpnDeviceTest {
         controlPlaneCheck: Boolean = false,
         startupOnly: Boolean = false,
         transferOnly: Boolean = false,
+        phaseComparison: Boolean = false,
         videoOnly: Boolean = false,
         naturalIdleWake: Boolean = false,
         standbyControl: CodespaceStandby? = null,
@@ -1577,7 +1604,9 @@ class LiveVpnDeviceTest {
         require(tuning == "saved" || !uiStart) { "UI startup must use the unchanged saved profile" }
         val savedSource = VlessUriParser.parse(savedProfile!!.rawUri).getOrThrow()
         val parsedProfile = if (comparing) {
-            require(tuning == "saved") { "A transport comparison must preserve the saved XHTTP tuning" }
+            require(tuning == "saved" || (phaseComparison && transport == Transport.XHTTP)) {
+                "A transport comparison must preserve the saved XHTTP tuning"
+            }
             sameEdgeProfile(savedSource, args, requireNotNull(transport))
         } else savedSource
         val expectedCodespace = standbyControl?.codespaceName ?: args.getString("expectedCodespace")
@@ -1722,6 +1751,21 @@ class LiveVpnDeviceTest {
                 connectivity.getNetworkCapabilities(connectivity.activeNetwork)
                     ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             )
+            if (phaseComparison) {
+                val result = ConnectionCheck.run(connectivity, settings.routingPolicy)
+                report("event=phases " + result.replace('\n', ' '))
+                assertEquals("One or more connection checks failed or were skipped", 4,
+                    result.lineSequence().count { it.endsWith(" OK") })
+                val addresses = withContext(Dispatchers.IO) {
+                    requireNotNull(connectivity.activeNetwork).getAllByName("www.gstatic.com")
+                }
+                val fake = addresses.any {
+                    it is Inet4Address && (it.address[0].toInt() and 255) == 240 &&
+                        (it.address[1].toInt() and 255) < 16
+                }
+                report("event=resolver gstatic_in_fake_pool=$fake")
+                assertControlledRuntimeIdentity()
+            }
             assertResponsiveQuorum(probeHttpsQuorum(client, "initial"), "initial")
             if (smallProbesOnly) {
                 report("transfer_sample_skipped=true small_probes_only=true")
@@ -1755,6 +1799,7 @@ class LiveVpnDeviceTest {
             }
             if (transferOnly) {
                 assertResponsiveQuorum(probeHttpsQuorum(client, "after_transfer"), "after_transfer")
+                if (phaseComparison) assertControlledRuntimeIdentity()
                 report("bounded_transfer_acceptance=true payload_budget_bytes=${downloadBytes + uploadBytes}")
                 return@runBlocking
             }

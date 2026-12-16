@@ -11,6 +11,12 @@ internal object RoutingGeoData {
     private val geoip = Asset("geoip.dat", 44_274, "81de4f35962979b6bf02b1dde4d2e82e0bbbf952d1bcb765a62131cee12bb650")
     private val geosite = Asset("geosite.dat", 37_555, "e730e6ed82aa5ada9d4defe1faa93448eeac4e543705df20714a5b251f281bd1")
 
+    // Recheck with the pinned Xray matcher when either the asset or the probe host changes.
+    fun excludesDownloadHost(group: String, host: String): Boolean =
+        host == "speed.cloudflare.com" &&
+            geosite.sha256 == "e730e6ed82aa5ada9d4defe1faa93448eeac4e543705df20714a5b251f281bd1" &&
+            group in setOf("geosite:category-ir", "geosite:private", "geosite:category-ads-all")
+
     private data class Asset(val name: String, val length: Int, val sha256: String)
 
     fun prepare(context: Context, policy: RoutingPolicy): String =

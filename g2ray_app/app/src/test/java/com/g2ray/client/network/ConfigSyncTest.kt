@@ -62,6 +62,68 @@ class ConfigSyncTest {
         assertEquals(1, ConfigSync.parseBundle(json(ws).toByteArray(), space).size)
     }
 
+    @Test fun customWsPortsRequireExplicitMatchingMetadataAndCannotTargetSync() {
+        val ws = uri().replace("443.app", "9443.app").replace("type=xhttp", "type=ws")
+        fun bundle(port: String) = json(ws).replaceFirst("{", "{\"ws_port\":$port,").toByteArray()
+        assertTrue(runCatching { ConfigSync.parseBundle(json(ws).toByteArray(), space) }.isFailure)
+        assertEquals(1, ConfigSync.parseBundle(bundle("9443"), space).size)
+        assertTrue(runCatching { ConfigSync.parseBundle(bundle("9443"), space, 9443) }.isFailure)
+        for (port in listOf("8443", "9443.1", "65536", "443", "null", "\"9443\"")) {
+            assertTrue(runCatching { ConfigSync.parseBundle(bundle(port), space) }.isFailure)
+        }
+    }
+
+    @Test fun equivalentWhitespaceDoesNotDuplicateOrRetireManagedRoutes() {
+        repo.applySync(plan("/test"), true)
+        val current = repo.profiles.value
+        val original = VlessUriParser.parse(uri()).getOrThrow()
+        val next = SyncPlan.stage(id, repo.pairing(id), pair, current, SyncResult.Bundle(
+            listOf(original.copy(rawUri = " " + original.rawUri + " ")), etag))
+        assertTrue(next.additive)
+        assertTrue(next.added.isEmpty())
+        assertEquals(1, next.unchanged)
+        assertEquals(current.single().id, next.managed.single())
+    }
+
+    @Test fun transientFailureRetriesSoonerAndPendingPreviewSurvivesManualChecks() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        var now = 100L
+        var calls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            Response.Builder().request(chain.request()).code(if (calls == 1) 503 else 200)
+                .message("fixture").protocol(Protocol.HTTP_1_1).body(json(uri("/new")).toResponseBody()).build()
+        }.build()
+        try {
+            val controller = ConfigSyncController(repo, this, ConfigSync(client), { now }) { false }
+            suspend fun refresh() {
+                controller.refreshActiveIfDue()
+                coroutineContext[kotlinx.coroutines.Job]!!.children.toList().forEach { it.join() }
+            }
+            refresh()
+            assertEquals(1, calls)
+            now += 59_999
+            refresh()
+            assertEquals(1, calls)
+            now++
+            refresh()
+            val pending = controller.results.value.getValue(id).plan!!
+            controller.fetch(id)
+            assertSame(pending, controller.results.value.getValue(id).plan)
+            assertTrue(controller.results.value.getValue(id).message.contains("Apply sync or Cancel"))
+            controller.clear(id)
+            now += 899_999
+            refresh()
+            assertEquals(2, calls)
+            now++
+            refresh()
+            assertEquals(3, calls)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
     @Test fun preservesManualProfilesOnRotationAndAfterUnpair() {
         val manual = repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/manual")).getOrThrow())).single()
         val before = repo.activeSelection.value

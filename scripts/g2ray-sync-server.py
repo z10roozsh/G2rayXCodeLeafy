@@ -14,7 +14,8 @@ import sys
 import tempfile
 import time
 from collections import deque
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import BoundedSemaphore, Lock
 
 MAX_BYTES = 256 * 1024
 TOKEN = re.compile(r"[0-9a-f]{64}")
@@ -53,8 +54,13 @@ def load_bundle(path, name):
     ):
         raise ValueError("invalid configs")
     # Suppress changing timestamps, quota and unrelated metadata in conditional reads.
-    body = json.dumps({"schema_version": 2, "codespace_name": name, "configs": configs},
-                      ensure_ascii=False, separators=(",", ":")).encode()
+    payload = {"schema_version": 2, "codespace_name": name, "configs": configs}
+    if "ws_port" in data:
+        port = data["ws_port"]
+        if type(port) is not int or not 1024 <= port <= 65535:
+            raise ValueError("invalid WS port")
+        payload["ws_port"] = port
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     if len(body) > MAX_BYTES:
         raise ValueError("oversized response")
     return body
@@ -89,17 +95,9 @@ class ExportHandler(BaseHTTPRequestHandler):
         key = read_key(self.server.key_file)
         if not key:
             return self.reply(503)
-        # One bounded global failure budget, independent of forwarding headers.
-        now = time.monotonic()
-        failed = self.server.failed
-        while failed and now - failed[0] >= 60:
-            failed.popleft()
-        auth = self.headers.get("Authorization", "").encode("latin1")
-        if not hmac.compare_digest(auth, ("Bearer " + key).encode()):
-            if len(failed) >= failed.maxlen:
-                return self.reply(429)
-            failed.append(now)
-            return self.reply(401)
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin1"), ("Bearer " + key).encode()):
+            return self.reply(self.server.failed_auth_status())
         try:
             raw = load_bundle(self.server.bundle, self.server.space)
         except (OSError, ValueError, RecursionError):
@@ -124,11 +122,40 @@ def proof(key, nonce, name):
     return hmac.new(key.encode(), f"ready:{name}:{nonce}".encode(), hashlib.sha256).hexdigest()
 
 
-class ExportServer(HTTPServer):
+class ExportServer(ThreadingHTTPServer):
     def __init__(self, port, key_file, bundle, name):
         self.key_file, self.bundle, self.space = key_file, bundle, name
         self.failed = deque(maxlen=10)
+        self.failure_lock = Lock()
+        self.slots = BoundedSemaphore(4)
         super().__init__(("127.0.0.1", port), ExportHandler)
+
+    def failed_auth_status(self):
+        # One budget across workers, independent of forwarding headers.
+        with self.failure_lock:
+            now = time.monotonic()
+            while self.failed and now - self.failed[0] >= 60:
+                self.failed.popleft()
+            if len(self.failed) >= self.failed.maxlen:
+                return 429
+            self.failed.append(now)
+            return 401
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self, request, client_address):
         # Disconnects must not put URLs or request data on disk.

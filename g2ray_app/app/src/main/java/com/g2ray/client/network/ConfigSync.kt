@@ -63,17 +63,23 @@ internal class ConfigSync(private val client: OkHttpClient = defaultClient) {
                 .connectTimeout(4, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()
         }
 
-        fun parseBundle(raw: ByteArray, space: String): List<G2RayProfile> {
+        fun parseBundle(raw: ByteArray, space: String, syncPort: Int = 8088): List<G2RayProfile> {
             require(raw.size in 1..LIMIT.toInt())
             val obj = strictObject(raw)
             require(obj["schema_version"] == 2.0 && obj["codespace_name"] == space)
+            val wsPort = if ("ws_port" in obj) {
+                val value = obj["ws_port"] as Double
+                require(value == value.toInt().toDouble() && value.toInt() in 1024..65535)
+                value.toInt()
+            } else 8443
             val links = obj["configs"] as List<*>
             require(links.size in 1..128)
             return links.map { item ->
                 val uri = item as String
                 require(uri.startsWith("vless://") && uri.none(Char::isISOControl))
                 val profile = VlessUriParser.parse(uri).getOrThrow()
-                val port = if (profile.transport == Transport.WS) 8443 else 443
+                val port = if (profile.transport == Transport.WS) wsPort else 443
+                require(port != syncPort)
                 val host = "$space-$port.app.github.dev"
                 require(profile.sni == host && profile.hostHeader == host && profile.port == 443)
                 require(profile.address == host || VlessUriParser.isUsablePublicIpv4(profile.address))
@@ -100,7 +106,7 @@ internal class ConfigSync(private val client: OkHttpClient = defaultClient) {
                             return@executeCancellable SyncResult.Status.Invalid
                         }
                         val raw = body.bytes()
-                        val profiles = try { parseBundle(raw, pair.space) } catch (_: Exception) {
+                        val profiles = try { parseBundle(raw, pair.space, pair.port) } catch (_: Exception) {
                             return@executeCancellable SyncResult.Status.Invalid
                         }
                         val next = response.header("ETag")?.takeIf { it.matches(Regex("\"[a-f0-9]{64}\"")) }

@@ -92,6 +92,11 @@ class SyncServerTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_incomplete_headers_do_not_block_another_phone(self):
+        with socket.create_connection(self.server.server_address, timeout=2) as stalled:
+            stalled.sendall(b"GET /v1/sync HTTP/1.1\r\nHost: localhost\r\n")
+            self.assertEqual(self.request()[0], 200)
+
     def test_real_envelope_etag_and_revocation(self):
         status, body, etag = self.request()
         self.assertEqual(status, 200)
@@ -111,6 +116,24 @@ class SyncServerTest(unittest.TestCase):
             self.assertEqual(status, 401 if i < 10 else 429)
             self.assertEqual(body, b"")
         self.assertEqual(len(self.server.failed), 10)
+        self.assertEqual(self.request()[0], 200)
+
+    def test_explicit_websocket_port_is_preserved_and_validated(self):
+        self.bundle.write_text(json.dumps(dict(self.obj, ws_port=9443)))
+        self.assertEqual(json.loads(self.request()[1])["ws_port"], 9443)
+        for invalid in (443, 65536, "8443", 9443.5, True):
+            self.bundle.write_text(json.dumps(dict(self.obj, ws_port=invalid)))
+            self.assertEqual(self.request()[0], 503)
+
+    def test_concurrency_is_bounded_and_recovers(self):
+        for _ in range(4):
+            self.assertTrue(self.server.slots.acquire(blocking=False))
+        try:
+            with self.assertRaises((ConnectionError, http.client.RemoteDisconnected)):
+                self.request()
+        finally:
+            for _ in range(4):
+                self.server.slots.release()
         self.assertEqual(self.request()[0], 200)
 
     def test_refuses_wrong_schema_origin_and_missing_export(self):

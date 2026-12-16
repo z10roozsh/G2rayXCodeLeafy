@@ -14,6 +14,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PhaseSampleTest {
+    @Test fun unrelatedDirectRulesAllowDownloadButAmbiguousRulesNeverDo() {
+        fun allowed(rule: RoutingRule) = ConnectionCheck.canCheckDownload(
+            RoutingPolicy(customRulesEnabled = true, customRules = listOf(rule)))
+        val direct = RoutingRule(RoutingAction.Direct)
+        assertTrue(allowed(direct.copy(domains = listOf("domain:ir", "geosite:category-ir"))))
+        assertTrue(allowed(direct.copy(domains = listOf("domain:oudflare.com", "full:cloudflare.com"))))
+        assertTrue(allowed(direct.copy(network = "udp")))
+        assertTrue(allowed(direct.copy(port = "80,444-65535")))
+        assertFalse(allowed(direct.copy(port = "80,400-443")))
+        assertFalse(allowed(direct.copy(ip = listOf("geoip:ir"))))
+        for (matcher in listOf("domain:cloudflare.com", "full:speed.cloudflare.com",
+            "keyword:oudflare", "geosite:unknown")) {
+            assertFalse(allowed(direct.copy(domains = listOf("domain:ir", matcher))))
+        }
+        assertFalse(ConnectionCheck.canCheckDownload(RoutingPolicy(bypassDomains = listOf("cloudflare.com"))))
+        assertTrue(ConnectionCheck.canCheckDownload(RoutingPolicy(bypassIranianDomains = true)))
+    }
+
     @Test fun countsPartialBodyAndRecognizesReuseWithoutExposingRequest() = runBlocking {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 5000

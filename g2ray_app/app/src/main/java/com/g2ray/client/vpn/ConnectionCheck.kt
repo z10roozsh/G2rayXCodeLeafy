@@ -72,6 +72,31 @@ internal suspend fun measuredDownload(
 
 internal object ConnectionCheck {
     private const val BYTES = 256 * 1024
+    private const val DOWNLOAD_HOST = "speed.cloudflare.com"
+
+    // Only rule out a bypass when we can prove this HTTPS request cannot match it.
+    internal fun canCheckDownload(policy: RoutingPolicy): Boolean {
+        fun domainMatches(name: String) = DOWNLOAD_HOST == name || DOWNLOAD_HOST.endsWith(".$name")
+        if (policy.bypassDomains.any(::domainMatches)) return false
+        return policy.activeRules.none { rule ->
+            if (rule.action != RoutingAction.Direct || rule.network == "udp") return@none false
+            if (rule.port?.split(',')?.any { range ->
+                    val low = range.substringBefore('-').toIntOrNull() ?: return@any true
+                    val high = range.substringAfter('-').toIntOrNull() ?: return@any true
+                    443 in low..high
+                } == false) return@none false
+            rule.domains.isEmpty() || rule.domains.any { matcher ->
+                val value = matcher.substringAfter(':')
+                when (matcher.substringBefore(':')) {
+                    "full" -> DOWNLOAD_HOST == value
+                    "domain" -> domainMatches(value)
+                    "keyword" -> value in DOWNLOAD_HOST
+                    "geosite" -> !RoutingGeoData.excludesDownloadHost(matcher, DOWNLOAD_HOST)
+                    else -> true
+                }
+            }
+        }
+    }
 
     suspend fun run(cm: ConnectivityManager, policy: RoutingPolicy): String = withContext(Dispatchers.IO) {
         val vpn = cm.activeNetwork ?: return@withContext "No VPN network available."
@@ -83,8 +108,7 @@ internal object ConnectionCheck {
                 cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
         if (!current()) return@withContext "Connect G2Ray before testing."
-        val checkDownload = policy.activeRules.none { it.action == RoutingAction.Direct } &&
-            policy.bypassDomains.none { "speed.cloudflare.com" == it || "speed.cloudflare.com".endsWith(".$it") }
+        val checkDownload = canCheckDownload(policy)
         val resolver = NetworkDnsResolver(timeoutMs = 2500)
         val client = OkHttpClient.Builder()
             .socketFactory(vpn.socketFactory)
@@ -110,7 +134,7 @@ internal object ConnectionCheck {
                     currentCoroutineContext().ensureActive()
                     if (!current()) return@withContext "VPN route changed. Run the check again."
                     val url = if (expected == 0) "https://www.gstatic.com/generate_204"
-                        else "https://speed.cloudflare.com/__down?bytes=$expected&nonce=${System.nanoTime()}"
+                        else "https://$DOWNLOAD_HOST/__down?bytes=$expected&nonce=${System.nanoTime()}"
                     val request = Request.Builder().url(url).header("Accept-Encoding", "identity")
                         .header("Cache-Control", "no-store").build()
                     var sample: PhaseSample? = null

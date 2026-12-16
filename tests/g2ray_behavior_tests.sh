@@ -726,6 +726,16 @@ test_xhttp_upload_tuning_is_reversible_and_bundle_compatible() {
     [[ "$link" == *"extra=$(url_encode_query_value "$XHTTP_TUNED_EXTRA_JSON")"* ]] || fail 'tuned links lost their extra object'
     write_codespace_import_bundle "$link"
     jq -e --arg link "$link" '.schema_version == 2 and .configs[0] == $link' "$CODESPACE_BUNDLE_FILE" >/dev/null || fail 'current bundle changed the direct transport configuration'
+    (
+        WS_PORT=9443
+        WS_FALLBACK_FILE="$TMP_ROOT/test-custom-ws-enabled"
+        WS_FALLBACK_DISABLED_FILE="$TMP_ROOT/test-custom-ws-disabled"
+        enable_ws_fallback_mode
+        write_codespace_import_bundle "$link"
+        jq -e '.ws_port == 9443' "$CODESPACE_BUNDLE_FILE" >/dev/null || fail 'custom WS port missing'
+        jq -e 'has("ws_port") | not' "${CODESPACE_BUNDLE_FILE%.json}.legacy.json" >/dev/null || fail 'legacy WS metadata changed'
+        disable_ws_fallback_mode
+    ) || fail 'custom WS bundle failed'
     jq -e '.schema_version == 1 and .compatibility == "legacy_without_xhttp_extra" and (.configs[0] | contains("extra=") | not)' "${CODESPACE_BUNDLE_FILE%.json}.legacy.json" >/dev/null || fail 'legacy bundle lost its explicit compatibility contract'
     G2RAY_XHTTP_LINK_TUNING=off
     link=$(generate_link_for_address 20.0.0.1)

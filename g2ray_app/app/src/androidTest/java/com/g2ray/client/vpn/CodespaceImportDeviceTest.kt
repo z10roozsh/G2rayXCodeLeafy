@@ -73,13 +73,56 @@ class CodespaceImportDeviceTest {
         check(after.containsAll(old) && after.size == old.size + plan.added.size)
         check(repo.activeSelection.value == selection && repo.accounts.value == accounts && prefs.readSettings() == settings)
         val refresh = runBlocking {
-            ConfigSyncController(repo, this, client, ::stopped).also { it.refreshActiveIfDue() }
+            ConfigSyncController(repo, this, client, writable = ::stopped).also { it.refreshActiveIfDue() }
         }
         check(refresh.results.value[account.id]?.message == SyncResult.Status.Current.text)
         check(repo.profiles.value == after && repo.activeSelection.value == selection && prefs.readSettings() == settings)
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
             putString("stream", "\nLIVE_PAIR exported=${result.profiles.size} added=${plan.added.size} " +
                 "retained=${old.size} auto_refresh=current selection_unchanged=true settings_unchanged=true\n")
+        })
+    }
+
+    @Test fun importPairedAlternativesWithoutRetiringProfiles() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Explicit additive import required", args.getString("importPaired") == "true")
+        val space = requireNotNull(args.getString("expectedCodespace"))
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val network = app.getSystemService(ConnectivityManager::class.java)
+        fun stopped() = SocketProtector.vpnService == null &&
+            network.getNetworkCapabilities(network.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+            VpnStateRepository.state.value.tunnelState in setOf(TunnelState.Disabled, TunnelState.Disconnected)
+        check(stopped())
+        val repo = app.accountRepository
+        check(repo.savedDataReady.value && repo.loadError.value == null)
+        val prefs = VpnEnginePreferences(app.secureStore)
+        val settings = prefs.readSettings()
+        val selection = repo.activeSelection.value
+        val account = repo.accounts.value.single { it.enabled && it.codespaceName == space && it.id == selection.accountId }
+        val pairing = checkNotNull(repo.pairing(account.id))
+        check(pairing.space == space)
+        val before = repo.profiles.value
+        val saved = before.filter { it.accountId == account.id }.mapNotNull {
+            VlessUriParser.parse(it.rawUri).getOrNull()
+        }.filter { CodespaceProfileIdentity.matches(it, space) }
+        val client = ConfigSync()
+        val export = client.fetch(pairing.pair(), null)
+        check(export is SyncResult.Bundle && export.etag != null)
+        check(client.fetch(pairing.pair(), export.etag) == SyncResult.Status.Current)
+        require(export.profiles.all { route -> saved.any { it.uuid == route.uuid } })
+        val keys = saved.mapTo(mutableSetOf(), VlessUriParser::semanticRouteKey)
+        val missing = export.profiles.filter { keys.add(VlessUriParser.semanticRouteKey(it)) }
+        check(stopped() && repo.pairing(account.id) === pairing && repo.profiles.value == before &&
+            repo.activeSelection.value == selection)
+        if (missing.isNotEmpty()) repo.importProfiles(account.id, missing)
+        check(repo.reloadSavedData())
+        val after = repo.profiles.value
+        check(after.size == before.size + missing.size && after.containsAll(before))
+        check(repo.activeSelection.value == selection && prefs.readSettings() == settings)
+        check(repo.pairing(account.id)?.automatic == pairing.automatic)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("stream", "\nLIVE_IMPORT exported=${export.profiles.size} added=${missing.size} " +
+                "retained=${before.size} conditional_read=true selection_unchanged=true settings_unchanged=true\n")
         })
     }
 

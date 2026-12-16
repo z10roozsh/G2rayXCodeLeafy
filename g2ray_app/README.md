@@ -87,8 +87,11 @@ a completed download. A direct routing rule may suppress the download test.
 
 The regular all-config QR and manual import still work offline. Config sync is
 off by default and does not use a GitHub API key. Use this only on a trusted
-development workspace with a current schema-2 export and standard origins
-(XHTTP 443, WebSocket 8443). Custom fronts remain manual.
+development workspace with a current schema-2 export. The public TLS port
+remains 443. WebSocket uses the workspace's 8443 forwarded hostname unless
+the export declares a different `ws_port` (1024-65535, distinct from sync).
+When using a custom WS port, set `G2RAY_WS_PORT` consistently, regenerate the
+export and update both ends. Custom fronts remain manual.
 
 1. In the workspace run `bash g2ray.sh --config-sync enable`. This creates a
    private key under data and verifies a loopback listener on port 8088.
@@ -104,11 +107,13 @@ development workspace with a current schema-2 export and standard origins
    scan the QR or paste the code and tap **Parse Configs**. Check the workspace,
    ports and counts. Disconnect before applying changes and tap **Apply sync**.
 4. **Auto-sync new configs on app open** is optional. It checks only the
-   selected paired account, at most once per 15 minutes within the process,
-   without waking sleeping workspaces. It can add new profiles when settings
+   selected paired account on app open, normally at most once every 15 minutes
+   within the process. An unavailable host can be checked again after one
+   minute. There is no periodic job and no workspace wake. It can add new profiles when settings
    are writable. During an active tunnel or for replacements/removals it stages
    a review instead. Use **Sync account** in Configs or **Sync all paired accounts**
-   in Settings for a manual refresh. Staged results stay in memory only.
+   in Settings for a manual refresh. Apply or cancel an existing preview first.
+   Staged results stay in memory only.
 5. **Unpair** forgets the phone's pairing and leaves its routes intact.
    `bash g2ray.sh --config-sync rotate` revokes the old code (pair again).
    `bash g2ray.sh --config-sync disable` revokes access and stops the local

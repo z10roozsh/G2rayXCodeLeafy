@@ -76,6 +76,66 @@ pass 'Setup idle estimate is scoped, timezone-aware and read-only, including aft
     export G2RAY_SOURCE_ONLY=1
     # shellcheck source=../g2ray.sh
     source "$POLICY_SCRIPT"
+    CODESPACE_ENV_JSON_FILE="$TMP_ROOT/host.json"
+    CODESPACE_SHARED_ENV_FILE="$TMP_ROOT/missing"
+    printf '%s\n' '{"CODESPACE_NAME":"compat-space"}' > "$CODESPACE_ENV_JSON_FILE"
+    listener=ready
+    visibility=private
+    run_config_sync() { [[ "$1" == status && "$listener" == ready ]]; }
+    run_gh() {
+        if [[ "$*" == 'codespace ports forward 8088:0 -c compat-space' ]]; then
+            [[ "$G2RAY_GH_TIMEOUT_SEC" == 6 ]] || return 1
+            printf '%s\n' "$*" >> "$TMP_ROOT/sync-registration"
+            if [[ "$visibility" == absent ]]; then visibility=private; fi
+            return 124
+        fi
+        [[ "$*" == 'codespace ports -c compat-space --json sourcePort,visibility' ]] || return 1
+        case "$visibility" in
+            error) return 1 ;;
+            absent|unavailable) printf '[{"sourcePort":443,"visibility":"public"}]\n' ;;
+            *) printf '[{"sourcePort":443,"visibility":"public"},{"sourcePort":8088,"visibility":"%s"}]\n' "$visibility" ;;
+        esac
+    }
+    ensure_codespace_port_public_for_port() {
+        printf '%s\n' "$*" >> "$TMP_ROOT/sync-calls"
+        visibility=public
+    }
+    if config_sync_public_access restore; then fail 'Unpaired workspace exposed a sync port'; fi
+    if config_sync_public_access remember; then fail 'Private port authorized future public access'; fi
+    visibility=public
+    config_sync_public_access remember >/dev/null || fail 'Explicit opt-in was rejected'
+    listener=wrong
+    if config_sync_public_access restore; then fail 'Unverified listener was published'; fi
+    listener=ready
+    if G2RAY_SYNC_PORT=8181 config_sync_public_access restore; then fail 'Port change inherited consent'; fi
+    if CODESPACE_NAME=other-space config_sync_public_access restore; then fail 'Wrong workspace accepted'; fi
+    printf '%s\n' '{"CODESPACE_NAME":"other-space"}' > "$CODESPACE_ENV_JSON_FILE"
+    if CODESPACE_NAME=other-space config_sync_public_access restore; then fail 'Marker copied to another workspace'; fi
+    printf '%s\n' '{"CODESPACE_NAME":"compat-space"}' > "$CODESPACE_ENV_JSON_FILE"
+    config_sync_public_access restore || fail 'Public port not recognized'
+    for visibility in error org; do
+        if config_sync_public_access restore; then fail 'Port lookup or policy failure ignored'; fi
+    done
+    [[ ! -e "$TMP_ROOT/sync-registration" ]] || fail 'Attempted to register an existing or unknown port'
+    visibility=unavailable
+    if config_sync_public_access restore; then fail 'Registration failure ignored'; fi
+    [[ ! -e "$TMP_ROOT/sync-calls" ]] || fail 'Unexpected publication without private listener'
+    visibility=absent
+    config_sync_public_access restore || fail 'Opted-in listener could not re-register'
+    [[ "$(wc -l < "$TMP_ROOT/sync-registration")" -eq 2 ]] || fail 'Expected one bounded attempt per missing port'
+    [[ "$(cat "$TMP_ROOT/sync-calls")" == '8088 force' ]] || fail 'Unexpected forwarding request'
+    visibility=private
+    config_sync_public_access restore || fail 'Private registration could not be restored'
+    [[ "$visibility" == public ]] || fail 'Public access not confirmed'
+    env -u G2RAY_SOURCE_ONLY bash "$POLICY_SCRIPT" --config-sync forget-public >/dev/null
+    if config_sync_public_access restore; then fail 'Opt-out ignored'; fi
+)
+pass 'Only a verified sync listener on the explicitly opted-in host and port can regain public access'
+
+(
+    export G2RAY_SOURCE_ONLY=1
+    # shellcheck source=../g2ray.sh
+    source "$POLICY_SCRIPT"
     MOCK_STATUS=0
     with_runtime_lock() { printf '%s\n' "$1" >> "$POLICY_CALLS"; return "$MOCK_STATUS"; }
     for entry in start_xray generate_config prepare_headless_runtime ensure_runtime_ready force_reconnect; do

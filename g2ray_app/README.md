@@ -115,6 +115,17 @@ development workspace with a current schema-2 export and standard origins
    listener; remove the port forwarding separately. Enabled sync resumes on
    subsequent successful headless starts.
 
+GitHub can reset public ports to private on restart. For an explicitly
+published, verified sync listener on 8088 only, use
+`bash g2ray.sh --config-sync remember-public` in that Codespace to opt in
+to restoring its visibility on successful headless starts. This is separate
+from pairing. The listener must first pass a local key challenge. The opt-in
+is ignored on other workspaces and ports. Use `--config-sync forget-public`
+before making it private again. If the registration disappears, startup tries
+one short-lived loopback forward to re-register 8088 and checks the result.
+If GitHub refuses, check the Ports tab and the workspace policy. A failed
+sync does not block the VPN or clear saved profiles.
+
 ### Blocking traffic outside the VPN
 
 Start VPN hands connection ownership to the service immediately, without a

@@ -7405,10 +7405,6 @@ show_server_exit_location() {
     printf '  Compare these with a browser IP check through your active VPN.\n'
 }
 
-if [[ "${G2RAY_SOURCE_ONLY:-}" == "1" ]]; then
-    return 0 2>/dev/null || exit 0
-fi
-
 run_config_sync() {
     local action="$1" port="${G2RAY_SYNC_PORT:-8088}"
     if [[ "$action" != disable ]] && {
@@ -7423,10 +7419,74 @@ run_config_sync() {
         --bundle "$CODESPACE_BUNDLE_FILE"
 }
 
+config_sync_visibility() {
+    run_gh codespace ports -c "$CODESPACE_NAME" --json sourcePort,visibility |
+        jq -er 'if type != "array" then error("invalid port list") else
+            [ .[] | select(.sourcePort == 8088) ] |
+            if length == 0 then "absent"
+            elif length == 1 then .[0].visibility
+            else error("ambiguous sync port") end end'
+}
+
+# A pairing key alone never authorizes forwarding. Bind an explicit opt-in to
+# trusted host metadata, not to the panel's last-known or guessed workspace.
+config_sync_public_access() {
+    local action="$1" marker="$DATA_DIR/config-sync.public" name remote_visibility
+    [[ "${G2RAY_SYNC_PORT:-8088}" == 8088 && "$G2RAY_CODESPACES_HOST" == 1 ]] || return 1
+    name=$(detect_codespace_name_from_json_file "$CODESPACE_ENV_JSON_FILE" 2>/dev/null ||
+        detect_codespace_name_from_env_file "$CODESPACE_SHARED_ENV_FILE" 2>/dev/null) || return 1
+    [[ "$name" == "$CODESPACE_NAME" && "$name" =~ ^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$ ]] || return 1
+    if [[ "$action" == remember ]]; then
+        run_config_sync status >/dev/null || return 1
+        remote_visibility=$(config_sync_visibility) || return 1
+        [[ "$remote_visibility" == public ]] || return 1
+        _atomic_write "$marker" "$name:8088" || return 1
+        printf 'Public sync access on 8088 will be restored after successful workspace starts.\n'
+    else
+        [[ "$action" == restore && -f "$marker" && ! -L "$marker" &&
+            "$(<"$marker")" == "$name:8088" ]] || return 1
+        run_config_sync status >/dev/null || return 1
+        remote_visibility=$(config_sync_visibility) || return 1
+        if [[ "$remote_visibility" == absent ]]; then
+            # A restart can remove the registration. Use a short-lived loopback
+            # forward on an OS-assigned port, then check the actual remote state.
+            command -v timeout >/dev/null 2>&1 || return 1
+            G2RAY_GH_TIMEOUT_SEC=6 run_gh codespace ports forward 8088:0 -c "$name" \
+                </dev/null >/dev/null 2>&1 || true
+            remote_visibility=$(config_sync_visibility) || return 1
+        fi
+        [[ "$remote_visibility" == public ]] && return 0
+        [[ "$remote_visibility" == private ]] || return 1
+        run_config_sync status >/dev/null || return 1
+        ensure_codespace_port_public_for_port 8088 force || return 1
+        remote_visibility=$(config_sync_visibility) || return 1
+        [[ "$remote_visibility" == public ]]
+    fi
+}
+
+config_sync_forget_public() {
+    rm -f -- "$DATA_DIR/config-sync.public" || return 1
+    if [[ "$1" == disable ]]; then
+        run_config_sync disable
+    else
+        echo "Public access will not be restored; make the port private separately."
+    fi
+}
+
+if [[ "${G2RAY_SOURCE_ONLY:-}" == "1" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 if [[ "${1:-}" == "--config-sync" ]]; then
     case "${2:-}" in
-        enable|status|pair|rotate|disable) run_config_sync "$2"; exit $? ;;
-        *) printf '%s\n' 'Usage: bash g2ray.sh --config-sync {enable|status|pair|rotate|disable}' >&2; exit 2 ;;
+        remember-public)
+            with_file_lock "$DATA_DIR/config-sync.lock" 15 config_sync_public_access remember ||
+                { echo "Could not verify public sync on this workspace's port 8088." >&2; exit 1; }
+            exit 0 ;;
+        forget-public|disable)
+            with_file_lock "$DATA_DIR/config-sync.lock" 15 config_sync_forget_public "$2"; exit $? ;;
+        enable|status|pair|rotate) run_config_sync "$2"; exit $? ;;
+        *) printf '%s\n' 'Usage: bash g2ray.sh --config-sync {enable|status|pair|rotate|disable|remember-public|forget-public}' >&2; exit 2 ;;
     esac
 fi
 
@@ -7594,9 +7654,6 @@ if [[ "${1:-}" == "--silent-start" ]]; then
             || log_event WARN "boot_status nonfatal_write_failed reason=silent_start"
     elif prepare_headless_runtime "silent_start" >/dev/null 2>&1; then
         start_background_tasks || log_event WARN "headless_start reason=silent_start supervisor_start_deferred"
-        if [[ -s "$DATA_DIR/config-sync.key" ]]; then
-            run_config_sync resume || log_event WARN "config_sync resume_failed"
-        fi
         if wait_for_xhttp_route_ready "silent_start_verify" "$G2RAY_SILENT_START_VERIFY_SEC" >/dev/null 2>&1; then
             read -r _boot_code _boot_ms _boot_reason < <(xhttp_probe_metrics external)
             write_boot_status "ready" "silent_start" "Xray listener and the Codespaces route are usable." "${_boot_code:-0}" "${_boot_ms:-0}" \
@@ -7607,6 +7664,14 @@ if [[ "${1:-}" == "--silent-start" ]]; then
                 || log_event WARN "boot_status nonfatal_write_failed reason=silent_start"
             start_headless_route_settling_monitor "silent_start" \
                 || log_event WARN "headless_start reason=silent_start route_settle_start_deferred"
+        fi
+        if [[ -s "$DATA_DIR/config-sync.key" ]]; then
+            if ! run_config_sync resume; then
+                log_event WARN "config_sync resume_failed"
+            elif [[ -s "$DATA_DIR/config-sync.public" ]]; then
+                with_file_lock "$DATA_DIR/config-sync.lock" 15 config_sync_public_access restore ||
+                    log_event WARN "config_sync public_restore_failed"
+            fi
         fi
     else
         read -r _boot_code _boot_ms _boot_reason < <(xhttp_probe_metrics external)

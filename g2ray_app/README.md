@@ -302,9 +302,10 @@ jitter. These measurements are from the phone and therefore reflect the
 user's actual ISP path better than Codespace-side route probes, but they are
 not throughput tests.
 
-**Auto-optimize routes** is enabled by default and runs at most once every 30
-minutes while the VPN is stopped and the selected Codespace was last known
-ready. It combines the server-exported IPs with bounded system, Cloudflare DoH,
+**Auto-optimize routes** is enabled by default. It scans only while the VPN is
+stopped and the selected Codespace was last known ready. The usual cooldown is
+30 minutes; a newly confirmed wake can permit an earlier scan. It combines
+the server-exported IPs with bounded system, Cloudflare DoH,
 Google DoH, and a small curated set of Google EDNS Client Subnet views for the
 exact dial hostname (TLS name for numeric endpoints). Discovery is scoped to
 the hostname and port. Only answers on the matching DNS chain are used;
@@ -325,14 +326,19 @@ failures, and hysteresis. A full-batch failure does not change saved health.
 This improves route coverage and phone-side route choice; the bounded samples
 are comparative signals, not a speed-test or throughput guarantee.
 
-**Seamless route failover** is enabled by default. When at least two recent,
-phone-verified configs share the selected config's exact Codespace and
-transport settings, the running Xray config carries up to three distinct edge
-addresses. Xray probes them concurrently and uses least-ping selection for new
-connections, with the user's selected route as the startup fallback. The
-outer service recovery remains responsible for a stopped Codespace or total
-route failure. Disable the switch to use one outbound and zero observatory
-traffic.
+**Seamless route failover** is enabled by default. The live primary pool is
+limited to three distinct endpoints, including the selected route when it
+resolves. Only profiles with the same account and transport template compete
+for those slots. Older untuned links and WebSocket alternatives cannot crowd
+out tuned XHTTP backups. Recent successful measurements take priority;
+eligible unmeasured endpoints can fill spare slots. Recent download failures
+exclude optional routes on that network, not an explicit user selection.
+
+With multiple primary endpoints, Xray probes them concurrently every 20
+seconds using a small HTTPS request and prefers lower latency for new
+connections. This does not measure sustained throughput or move a running
+download between exits. Disable the switch for a single primary endpoint
+without observatory probes. Separate service recovery handles total failure.
 
 The foreground service keeps the selected profile across failures. If the live
 route stops responding, it performs bounded local recovery, then wakes and

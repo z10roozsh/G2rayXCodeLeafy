@@ -123,6 +123,34 @@ class VpnCaptureLifecycleTest {
         }
     }
 
+    @Test fun syncedRoutesKeepCompatibleBackupsBehindOlderProfilesOnTheSameEdges() = runTest {
+        withService { service ->
+            val repository = AccountRepository(fixtureStore(service))
+            val account = repository.addAccount("Primary", "", "current-fixture")
+            val old = (1..12).map { index ->
+                val ws = originProfile("current-fixture", "20.0.0.$index")
+                VlessUriParser.parse(ws.rawUri.replace("type=ws", "type=xhttp&mode=packet-up&alpn=h2"))
+                    .getOrThrow()
+            }
+            val tuned = old.take(4).map {
+                VlessUriParser.parse(it.rawUri + "&extra=%7B%22scMaxEachPostBytes%22%3A60000%7D").getOrThrow()
+            }
+            repository.importProfiles(account.id, old + tuned)
+            setField(service, "accountRepository\$delegate", lazyOf(repository))
+            val before = repository.activeSelection.value
+
+            fun routes(control: String? = null) =
+                invoke(service, "liveRouteProfilesFor", tuned.first(), account.id, control) as List<*>
+
+            assertEquals(tuned.take(3), routes())
+            assertEquals(listOf(tuned[0], tuned[3], tuned[1]), routes(tuned[3].address))
+            setField(service, "seamlessFailoverEnabled", false)
+            assertEquals(listOf(tuned.first()), routes())
+            assertEquals(before, repository.activeSelection.value)
+            assertEquals(old.size + tuned.size, repository.profiles.value.size)
+        }
+    }
+
     @Test fun repeatedInvalidStartReusesTheIdleCaptureGuard() = runTest {
         withService { service ->
             val request = Intent(G2RayVpnService.ACTION_START)

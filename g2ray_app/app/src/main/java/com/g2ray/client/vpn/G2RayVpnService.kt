@@ -50,7 +50,6 @@ import com.g2ray.client.network.GitHubStartProvenance
 import com.g2ray.client.network.confirmsRunningSession
 import com.g2ray.client.network.confirmsStoppedCodespace
 import com.g2ray.client.network.MAX_WAKE_RETRY_DELAY_MS
-import com.g2ray.client.network.RouteCandidateDiscovery
 import com.g2ray.client.network.RouteEndpoint
 import com.g2ray.client.network.RouteMeasurementContext
 import com.g2ray.client.network.WakeBackendSelector
@@ -498,6 +497,37 @@ class G2RayVpnService : VpnService() {
             }
         }
 
+        private fun alternativeProfileOrder(
+            sessionHealth: Map<String, SessionProfileHealth>,
+            networkKey: String?,
+            nowMs: Long
+        ): Comparator<StoredG2RayProfile> =
+            compareBy<StoredG2RayProfile> {
+                sessionHealth[it.rawUri]?.consecutiveFailures ?: 0
+            }
+                .thenBy {
+                    sessionHealth[it.rawUri]?.lastAttemptSucceeded != true
+                }
+                .thenBy {
+                    if (sessionHealth[it.rawUri]?.lastAttemptSucceeded == true) {
+                        false
+                    } else {
+                        persistedRouteHistoryFresh(it, nowMs, networkKey) && it.lastDelayError != null
+                    }
+                }
+                .thenBy {
+                    if (sessionHealth[it.rawUri]?.lastAttemptSucceeded == true) {
+                        0
+                    } else {
+                        if (persistedRouteHistoryFresh(it, nowMs, networkKey)) it.delayFailureCount else 0
+                    }
+                }
+                .thenBy {
+                    sessionHealth[it.rawUri]?.lastSuccessLatencyMs
+                        ?: persistedRouteScore(it, networkKey, nowMs)
+                }
+                .thenBy { it.createdAt }
+
         internal fun selectAlternativeProfiles(
             profiles: List<StoredG2RayProfile>,
             accountId: String?,
@@ -512,33 +542,7 @@ class G2RayVpnService : VpnService() {
             val ranked = profiles
                 .asSequence()
                 .filter { it.accountId == accountId && it.rawUri != currentRawUri }
-                .sortedWith(
-                    compareBy<StoredG2RayProfile> {
-                        sessionHealth[it.rawUri]?.consecutiveFailures ?: 0
-                    }
-                        .thenBy {
-                            sessionHealth[it.rawUri]?.lastAttemptSucceeded != true
-                        }
-                        .thenBy {
-                            if (sessionHealth[it.rawUri]?.lastAttemptSucceeded == true) {
-                                false
-                            } else {
-                                persistedRouteHistoryFresh(it, nowMs, networkKey) && it.lastDelayError != null
-                            }
-                        }
-                        .thenBy {
-                            if (sessionHealth[it.rawUri]?.lastAttemptSucceeded == true) {
-                                0
-                            } else {
-                                if (persistedRouteHistoryFresh(it, nowMs, networkKey)) it.delayFailureCount else 0
-                            }
-                        }
-                        .thenBy {
-                            sessionHealth[it.rawUri]?.lastSuccessLatencyMs
-                                ?: persistedRouteScore(it, networkKey, nowMs)
-                        }
-                        .thenBy { it.createdAt }
-                )
+                .sortedWith(alternativeProfileOrder(sessionHealth, networkKey, nowMs))
                 .toList()
 
             val selected = ArrayList<StoredG2RayProfile>(minOf(maxCandidates, ranked.size))
@@ -2572,18 +2576,16 @@ class G2RayVpnService : VpnService() {
         val sessionHealth = sessionProfileHealthSnapshot()
         val nowMs = System.currentTimeMillis()
         val networkKey = (application as G2RayApplication).routeMeasurementContext.keyFor(underlyingNetwork)
-        val storedCandidates = selectAlternativeProfiles(
-            profiles = profileCandidatesForAccount(accountId),
-            accountId = accountId,
-            currentRawUri = selected.rawUri,
-            maxCandidates = if (peerControlAddress == null) 10 else RouteCandidateDiscovery.MAX_CANDIDATES,
-            sessionHealth = sessionHealth,
-            networkKey = networkKey,
-            nowMs = nowMs
-        )
-        val parsedCandidates = storedCandidates.mapNotNull { stored ->
-            VlessUriParser.parse(stored.rawUri).getOrNull()?.let { parsed -> stored to parsed }
-        }
+        // Recovery can change transport, but the live pool cannot. Do not let
+        // older templates on the same IPs consume slots before eligibility checks.
+        val template = VlessUriParser.transportTemplateKey(selected)
+        val order = alternativeProfileOrder(sessionHealth, networkKey, nowMs)
+        val parsedCandidates = parsedProfilesForAccount(accountId)
+            .filter { (stored, parsed) ->
+                stored.rawUri != selected.rawUri && VlessUriParser.transportTemplateKey(parsed) == template
+            }
+            .sortedWith(compareBy(order) { it.first })
+            .toList()
         return selectLiveRouteProfiles(
             selected,
             parsedCandidates,
@@ -4479,16 +4481,20 @@ class G2RayVpnService : VpnService() {
             .takeIf { CodespaceProfileIdentity.conflictsWith(profile, expected) }
     }
 
-    private fun profileCandidatesForAccount(accountId: String?): List<StoredG2RayProfile> {
-        if (accountId.isNullOrBlank()) return emptyList()
+    private fun profileCandidatesForAccount(accountId: String?): List<StoredG2RayProfile> =
+        parsedProfilesForAccount(accountId).map { it.first }.toList()
+
+    private fun parsedProfilesForAccount(accountId: String?): Sequence<Pair<StoredG2RayProfile, G2RayProfile>> {
+        if (accountId.isNullOrBlank()) return emptySequence()
         // Existing links can predate import validation or a later account edit.
         // Filter before ranking/limiting so stale bindings cannot crowd out
         // valid backups or spend a route attempt on another host.
-        return accountRepository.profiles.value.filter { stored ->
-            stored.accountId == accountId && VlessUriParser.parse(stored.rawUri).getOrNull()?.let {
-                profileBindingFailure(it, accountId) == null
-            } == true
-        }
+        return accountRepository.profiles.value.asSequence()
+            .filter { it.accountId == accountId }
+            .mapNotNull { stored ->
+                val parsed = VlessUriParser.parse(stored.rawUri).getOrNull() ?: return@mapNotNull null
+                if (profileBindingFailure(parsed, accountId) == null) stored to parsed else null
+            }
     }
 
     private fun systemAlwaysOnEnabled(): Boolean? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

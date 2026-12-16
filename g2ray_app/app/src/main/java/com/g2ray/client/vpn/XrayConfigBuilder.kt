@@ -22,6 +22,7 @@ object XrayConfigBuilder {
     private const val OBSERVATORY_PROBE_INTERVAL = "20s"
     private const val MAX_LIVE_PROXY_OUTBOUNDS = 3
     private const val FAKE_DNS_IPV4_POOL = "240.0.0.0/12"
+    private const val LOCAL_DNS = "198.18.0.2"
     private const val FAKE_DNS_POOL_SIZE = 65_535
     private const val DPI_COMPATIBILITY_FINAL_MASK = """{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","lengths":["5","94","1"],"delays":["0"],"maxSplit":"0"}},{"type":"fragment","settings":{"packets":"1-1","lengths":["109","1"],"delays":["1"],"maxSplit":"355"}}]}"""
 
@@ -230,6 +231,15 @@ object XrayConfigBuilder {
                     put("inboundTag", JSONArray().put(DNS_INBOUND_TAG))
                     putProxyTarget(balancedRoutes)
                 })
+                // Android may probe the advertised DNS server for encrypted DNS.
+                // This virtual address is local only; never send those probes to a
+                // bypass rule or to the remote exit. Explicit external DoT is untouched.
+                if (fakeDnsEnabled) put(JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", dnsIngressTags)
+                    put("ip", JSONArray().put("$LOCAL_DNS/32"))
+                    put("outboundTag", "block")
+                })
                 if (sniffForRouting) {
                     val verificationHosts = SocksRunningRouteProbe.HEALTH_URLS.map { it.toHttpUrl().host }.filter { host ->
                         customRules.isNotEmpty() ||
@@ -353,6 +363,9 @@ object XrayConfigBuilder {
         }
     }
 
+    internal fun tunDnsServers(fastDns: Boolean): List<String> =
+        if (fastDns) listOf(LOCAL_DNS) else listOf("1.1.1.1", "8.8.8.8")
+
     private fun buildProxyDnsObject(fakeDnsEnabled: Boolean = false): JSONObject {
         return JSONObject().apply {
             put("servers", JSONArray().apply {
@@ -370,7 +383,9 @@ object XrayConfigBuilder {
                 }
             })
             put("queryStrategy", "UseIPv4")
-            put("enableParallelQuery", true)
+            // Query FakeDNS first, without competing DoH requests for the same name.
+            // Xray skips FakeDNS for real-address lookups (including bypass).
+            put("enableParallelQuery", !fakeDnsEnabled)
             // Keep an expired answer briefly while Xray refreshes it in the
             // background. This prevents a short DoH outage from hanging every
             // browser lookup, while bounding stale data to ten minutes.
@@ -394,10 +409,7 @@ object XrayConfigBuilder {
                         put("fc00::1/64")
                     }
                 })
-                put("dns", JSONArray().apply {
-                    put("1.1.1.1")
-                    put("8.8.8.8")
-                })
+                put("dns", JSONArray(tunDnsServers(fakeDnsEnabled)))
             })
             put("sniffing", buildSniffing(fakeDnsEnabled, domainBypassEnabled))
         }

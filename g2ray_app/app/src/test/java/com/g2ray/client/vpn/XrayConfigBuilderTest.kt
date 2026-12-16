@@ -147,11 +147,21 @@ class XrayConfigBuilderTest {
             val rules = root.getJSONObject("routing").getJSONArray("rules")
             assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
             assertFalse(rules.getJSONObject(1).optString("outboundTag") == "bypass")
-            val bypass = rules.getJSONObject(2)
+            if (fakeDns) {
+                val local = rules.getJSONObject(2)
+                assertEquals("block", local.getString("outboundTag"))
+                val addresses = local.getJSONArray("ip")
+                assertEquals(1, addresses.length())
+                assertEquals("198.18.0.2/32", addresses.getString(0))
+                assertEquals(rules.getJSONObject(0).getJSONArray("inboundTag").toString(),
+                    local.getJSONArray("inboundTag").toString())
+            }
+            val bypassIndex = if (fakeDns) 3 else 2
+            val bypass = rules.getJSONObject(bypassIndex)
             assertEquals("bypass", bypass.getString("outboundTag"))
             assertEquals(listOf("domain:ir", "domain:example.ir"), (0 until bypass.getJSONArray("domain").length()).map { bypass.getJSONArray("domain").getString(it) })
             assertTrue(bypass.has("inboundTag"))
-            assertEquals("block", rules.getJSONObject(3).getString("outboundTag"))
+            assertEquals("block", rules.getJSONObject(bypassIndex + 1).getString("outboundTag"))
             val inbounds = root.getJSONArray("inbounds")
             for (i in 0 until inbounds.length()) {
                 val inbound = inbounds.getJSONObject(i)
@@ -539,8 +549,14 @@ class XrayConfigBuilderTest {
             assertEquals(65_535, fakeDns.getInt("poolSize"))
             assertFalse(root.has("fakedns"))
             assertEquals("fakedns", root.getJSONObject("dns").getJSONArray("servers").getString(0))
+            assertFalse(root.getJSONObject("dns").getBoolean("enableParallelQuery"))
 
             val dataInbound = root.getJSONArray("inbounds").getJSONObject(0)
+            if (engine == ActiveVpnEngine.XrayNative) {
+                val servers = dataInbound.getJSONObject("settings").getJSONArray("dns")
+                assertEquals(1, servers.length())
+                assertEquals("198.18.0.2", servers.getString(0))
+            }
             val overrides = dataInbound.getJSONObject("sniffing").getJSONArray("destOverride")
             assertEquals("fakedns", overrides.getString(0))
             assertEquals(1, overrides.length())

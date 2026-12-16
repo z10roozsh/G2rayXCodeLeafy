@@ -125,6 +125,10 @@ class SyncServerTest(unittest.TestCase):
             self.bundle.write_text(json.dumps(dict(self.obj, ws_port=invalid)))
             self.assertEqual(self.request()[0], 503)
 
+    def test_rejects_websocket_port_matching_active_sync_listener(self):
+        self.bundle.write_text(json.dumps(dict(self.obj, ws_port=self.server.server_port)))
+        self.assertEqual(self.request()[0], 503)
+
     def test_concurrency_is_bounded_and_recovers(self):
         for _ in range(4):
             self.assertTrue(self.server.slots.acquire(blocking=False))
@@ -152,7 +156,7 @@ class SyncServerTest(unittest.TestCase):
             stream = path.open.return_value.__enter__.return_value
             stream.fileno.return_value = actual.fileno()
             with self.assertRaises(ValueError):
-                sync.load_bundle(path, "demo-space")
+                sync.load_bundle(path, "demo-space", self.server.server_port)
             stream.read.assert_not_called()
         self.assertEqual(self.request()[0], 503)
 

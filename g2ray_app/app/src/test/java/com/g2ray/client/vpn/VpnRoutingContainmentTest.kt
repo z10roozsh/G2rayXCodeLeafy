@@ -31,6 +31,10 @@ class VpnRoutingContainmentTest {
                 for (network in listOf("tcp", "udp")) {
                     for (port in listOf(53, 80, 443, 853, 3478, 5349, 8443)) {
                         val target = target(root, tag, network, port)
+                        if (root.has("fakeDns")) {
+                            assertEquals(if (port == 53) "dns-out" else "block",
+                                target(root, tag, network, port, "198.18.0.2"))
+                        }
                         when {
                             port == 53 -> assertEquals("dns-out", target)
                             network == "udp" && port == 443 -> assertEquals("block", target)
@@ -64,12 +68,19 @@ class VpnRoutingContainmentTest {
         }
     }
 
-    private fun target(root: JSONObject, inboundTag: String, network: String, port: Int): String {
+    private fun target(root: JSONObject, inboundTag: String, network: String, port: Int,
+                       ip: String = "1.1.1.1"): String {
         val rules = root.getJSONObject("routing").getJSONArray("rules")
         for (index in 0 until rules.length()) {
             val rule = rules.getJSONObject(index)
             val tags = rule.optJSONArray("inboundTag")
             if (tags != null && (0 until tags.length()).none { tags.getString(it) == inboundTag }) continue
+            val ips = rule.optJSONArray("ip")
+            if (ips != null) {
+                assertEquals(1, ips.length())
+                assertEquals("198.18.0.2/32", ips.getString(0))
+                if (ips.getString(0) != "$ip/32") continue
+            }
             if (rule.has("network") && rule.getString("network") != network) continue
             if (rule.has("port") && rule.getString("port") != port.toString()) continue
             return if (rule.has("balancerTag")) "balancer:${rule.getString("balancerTag")}" else rule.getString("outboundTag")

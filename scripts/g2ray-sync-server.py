@@ -38,7 +38,7 @@ def rotate_key(path):
     os.replace(tmp.name, path)
 
 
-def load_bundle(path, name):
+def load_bundle(path, name, sync_port):
     with path.open("rb") as f:
         if not 0 < os.fstat(f.fileno()).st_size <= MAX_BYTES:
             raise ValueError("invalid export size")
@@ -57,7 +57,7 @@ def load_bundle(path, name):
     payload = {"schema_version": 2, "codespace_name": name, "configs": configs}
     if "ws_port" in data:
         port = data["ws_port"]
-        if type(port) is not int or not 1024 <= port <= 65535:
+        if type(port) is not int or not 1024 <= port <= 65535 or port == sync_port:
             raise ValueError("invalid WS port")
         payload["ws_port"] = port
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -99,7 +99,7 @@ class ExportHandler(BaseHTTPRequestHandler):
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin1"), ("Bearer " + key).encode()):
             return self.reply(self.server.failed_auth_status())
         try:
-            raw = load_bundle(self.server.bundle, self.server.space)
+            raw = load_bundle(self.server.bundle, self.server.space, self.server.server_port)
         except (OSError, ValueError, RecursionError):
             return self.reply(503)
         etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
@@ -220,7 +220,7 @@ def main():
         if not sys.stdout.isatty():
             sys.exit("Pairing output requires a private interactive terminal.")
         try:
-            load_bundle(args.bundle, args.name)
+            load_bundle(args.bundle, args.name, args.port)
         except (OSError, ValueError, RecursionError):
             sys.exit("Refresh the schema-2 config export first.")
         raw = json.dumps(dict(v=1, codespace=args.name, port=args.port, token=key)).encode()

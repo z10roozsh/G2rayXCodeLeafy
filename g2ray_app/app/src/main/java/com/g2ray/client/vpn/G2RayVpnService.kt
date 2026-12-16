@@ -152,6 +152,7 @@ class G2RayVpnService : VpnService() {
     @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnInterfaceIpv4Only: Boolean? = null
+    private var vpnInterfaceFastDns: Boolean? = null
     private val lifecycleGuard = TunnelLifecycleGuard()
     @Volatile
     private var activeLifecycleToken = 0L
@@ -1395,7 +1396,8 @@ class G2RayVpnService : VpnService() {
                         intent?.getBooleanExtra(EXTRA_SINGLE_EDGE, false) == true
                     seamlessFailoverEnabled = !singleEdge && vpnPreferences.isSeamlessFailoverEnabled()
                     routingPolicy = vpnPreferences.getRoutingPolicy()
-                    if (captureWasIpv4Only != ipv4Only || captureExclusions != routingPolicy.excludedPackages) {
+                    if (captureWasIpv4Only != ipv4Only || vpnInterfaceFastDns != fastDnsEnabled ||
+                        captureExclusions != routingPolicy.excludedPackages) {
                         tun = installTunInterface(lifecycleToken)
                     }
                     // Stop clears the old session cache, not saved profiles.
@@ -1558,9 +1560,8 @@ class G2RayVpnService : VpnService() {
             .setMtu(XrayConfigBuilder.VPN_TUN_MTU)
             .addAddress("198.18.0.1", 15)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
             .setBlocking(false)
+        XrayConfigBuilder.tunDnsServers(fastDnsEnabled).forEach { builder.addDnsServer(it) }
 
         if (!ipv4Only) {
             builder
@@ -1589,6 +1590,7 @@ class G2RayVpnService : VpnService() {
             val old = vpnInterface
             vpnInterface = tun
             vpnInterfaceIpv4Only = ipv4Only
+            vpnInterfaceFastDns = fastDnsEnabled
             runCatching { old?.close() }
         }
         return tun
@@ -1721,6 +1723,7 @@ class G2RayVpnService : VpnService() {
                         val lateTun = vpnInterface
                         vpnInterface = null
                         vpnInterfaceIpv4Only = null
+                        vpnInterfaceFastDns = null
                         runCatching { lateTun?.close() }
                     }
                     val stateAfterCleanup = pendingCleanupFinalState

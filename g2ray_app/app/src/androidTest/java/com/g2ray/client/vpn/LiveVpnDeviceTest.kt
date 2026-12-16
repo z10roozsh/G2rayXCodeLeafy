@@ -42,6 +42,8 @@ import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.network.CodespaceWakeCoordinator
 import com.g2ray.client.network.CodespaceWakeOutcome
 import com.g2ray.client.network.CodespaceWakeRequest
+import com.g2ray.client.network.ConfigSync
+import com.g2ray.client.network.SyncResult
 import com.g2ray.client.network.GitHubCodespaceCoordinator
 import com.g2ray.client.network.GitHubCodespaceOutcome
 import com.g2ray.client.network.GitHubCodespaceResponse
@@ -596,12 +598,15 @@ class LiveVpnDeviceTest {
         val before = prefs.readSettings()
         val selected = app.accountRepository.activeSelection.value
         val profiles = app.accountRepository.profiles.value.toList()
+        val iranTest = args.getString("probeIranBypass") == "true"
         try {
+            if (iranTest) prefs.setRoutingPolicy(before.routingPolicy.copy(bypassIranianDomains = true))
             if (before.seamlessFailoverEnabled) prefs.setSeamlessFailoverEnabled(false)
             if (fastDns != before.fastDnsEnabled) prefs.setFastDnsEnabled(fastDns)
             check(prefs.isFastDnsEnabled() == fastDns)
             runLiveTest(phaseComparison = true, transferOnly = true)
         } finally {
+            if (iranTest) prefs.setRoutingPolicy(before.routingPolicy)
             if (before.seamlessFailoverEnabled) prefs.setSeamlessFailoverEnabled(true)
             if (fastDns != before.fastDnsEnabled) prefs.setFastDnsEnabled(before.fastDnsEnabled)
             assertTrue("Engine or routing settings changed", before == prefs.readSettings())
@@ -706,7 +711,9 @@ class LiveVpnDeviceTest {
                 assertTrue("The tunneled request was observed at the same public IPv4 as the cellular baseline",
                     before.ip != after.ip)
                 val link = requireNotNull(connectivity.getLinkProperties(connectivity.activeNetwork))
-                assertEquals(setOf("1.1.1.1", "8.8.8.8"), link.dnsServers.map { it.hostAddress }.toSet())
+                val fast = VpnEnginePreferences(context.secureStore).isFastDnsEnabled()
+                val expectedDns = if (fast) setOf("198.18.0.2") else setOf("1.1.1.1", "8.8.8.8")
+                assertEquals(expectedDns, link.dnsServers.map { it.hostAddress }.toSet())
                 verifyUdpDnsCapture(timeoutMs = 7_000)
                 report("event=egress_verified physical_ip_reused=false " +
                     "physical_country=${before.country} vpn_country=${after.country} " +
@@ -1620,6 +1627,22 @@ class LiveVpnDeviceTest {
         val factors = Regex("ablate-(60000|1000000)-(10|30)-(0|20)").matchEntire(tuning)
         val profile = when {
             tuning == "saved" -> standbyControl?.profile ?: parsedProfile
+            tuning == "paired" && phaseComparison && comparing && transport == Transport.XHTTP -> {
+                val binding = requireNotNull(repository.pairing(savedProfile.accountId))
+                require(binding.space == expectedCodespace) { "Unexpected sync origin" }
+                val bundle = ConfigSync().fetch(binding.pair(), null)
+                check(bundle is SyncResult.Bundle) { "Cannot verify the current paired export" }
+                val exported = bundle.profiles.mapTo(mutableSetOf(), VlessUriParser::semanticRouteKey)
+                val base = VlessUriParser.semanticRouteKey(parsedProfile.copy(xhttpExtraJson = null))
+                val matching = repository.profiles.value.asSequence()
+                    .filter { it.accountId == savedProfile.accountId && it.transport == Transport.XHTTP }
+                    .mapNotNull { VlessUriParser.parse(it.rawUri).getOrNull() }
+                    .filter { p ->
+                        p.xhttpExtraJson != null && VlessUriParser.semanticRouteKey(p) in exported &&
+                            VlessUriParser.semanticRouteKey(p.copy(xhttpExtraJson = null)) == base
+                    }.distinctBy(VlessUriParser::semanticRouteKey).singleOrNull()
+                requireNotNull(matching) { "Expected one saved, exported variant on this exact edge" }
+            }
             tuning == "core-default" -> SyntheticProfileVariants.withoutXhttpExtra(parsedProfile)
             factors != null -> SyntheticProfileVariants.controlledXhttp(parsedProfile,
                 factors.groupValues[1].toInt(), factors.groupValues[2].toInt(), factors.groupValues[3].toInt())
@@ -1763,7 +1786,18 @@ class LiveVpnDeviceTest {
                     it is Inet4Address && (it.address[0].toInt() and 255) == 240 &&
                         (it.address[1].toInt() and 255) < 16
                 }
-                report("event=resolver gstatic_in_fake_pool=$fake")
+                val link = requireNotNull(connectivity.getLinkProperties(connectivity.activeNetwork))
+                val privateDns = if (android.os.Build.VERSION.SDK_INT >= 28) link.isPrivateDnsActive else false
+                report("event=resolver gstatic_in_fake_pool=$fake private_dns=$privateDns " +
+                    "iran_bypass=${settings.routingPolicy.bypassIranianDomains}")
+                if (args.getString("verifyResolver") == "true") {
+                    assertEquals("Unexpected VPN DNS mode", settings.fastDnsEnabled, fake)
+                }
+                args.getString("expectedCountry")?.let { country ->
+                    val exit = withContext(Dispatchers.IO) { observeIpv4Egress(client) }
+                    report("event=egress vpn_country=${exit.country}")
+                    assertEquals(country, exit.country)
+                }
                 assertControlledRuntimeIdentity()
             }
             assertResponsiveQuorum(probeHttpsQuorum(client, "initial"), "initial")

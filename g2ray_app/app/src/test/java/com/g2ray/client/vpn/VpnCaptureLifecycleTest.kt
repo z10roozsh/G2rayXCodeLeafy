@@ -491,6 +491,10 @@ class VpnCaptureLifecycleTest {
                 assertNull(ReflectionHelpers.getField<Any?>(config, "allowedApplications"))
                 assertNull(ReflectionHelpers.getField<Any?>(config, "disallowedApplications"))
                 assertEquals(listOf("1.1.1.1", "8.8.8.8"), ReflectionHelpers.getField<List<String>>(config, "dnsServers"))
+                setField(service, "fastDnsEnabled", true)
+                invoke(service, "establishTunInterface")
+                assertEquals(listOf("198.18.0.2"), ReflectionHelpers.getField<List<String>>(configs.last(), "dnsServers"))
+                setField(service, "fastDnsEnabled", false)
             }
         }
     }

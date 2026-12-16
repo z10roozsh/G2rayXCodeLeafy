@@ -91,6 +91,29 @@ class RouteOptimizationCandidatesTest {
     }
 
     @Test
+    fun healthyTuningSurvivesSameEdgePingButNotFailuresOrFasterOtherEdges() {
+        val current = measured("1", 500).let {
+            it.copy(second = it.second.copy(xhttpExtraJson = """{"scMaxEachPostBytes":60000}"""))
+        }
+        val stock = measured("2", 100).let { it.copy(second = current.second.copy(xhttpExtraJson = null)) }
+        val complete = RoutePerformanceSummary(true, 4_000_000, 1_000_000)
+        val failed = RoutePerformanceSummary(false, error = "Timed out")
+        val routes = listOf(current, stock)
+        fun choice(samples: Map<String, RoutePerformanceSummary>, otherEdge: Boolean = false) =
+            G2RayViewModel.automaticRouteChoice(
+                if (otherEdge) routes + measured("3", 150) else routes,
+                "1", Transport.XHTTP, samples, 10_000, "cell"
+            )?.id
+        assertEquals("1", choice(emptyMap()))
+        assertEquals("1", choice(mapOf("1" to complete, "2" to complete)))
+        assertEquals("2", choice(mapOf("1" to failed, "2" to complete)))
+        assertEquals("2", choice(mapOf("1" to complete.copy(uploadBps = null), "2" to complete)))
+        assertEquals("2", choice(mapOf("1" to complete, "2" to complete.copy(downloadBps = 8_000_000))))
+        assertEquals("2", choice(mapOf("2" to complete)))
+        assertEquals("3", choice(emptyMap(), otherEdge = true))
+    }
+
+    @Test
     fun smallGainAndUnconfirmedRoutesDoNotDisplaceTheSelection() {
         val fast = measured("2", 30)
         val routes = listOf(measured("1", 280), measured("3", 260), fast.copy(third = fast.third.copy(totalSamples = 1)))

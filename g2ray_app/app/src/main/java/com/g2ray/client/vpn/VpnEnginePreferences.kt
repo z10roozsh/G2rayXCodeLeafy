@@ -106,14 +106,31 @@ class VpnEnginePreferences internal constructor(
     }
 
     fun setRoutingPolicy(policy: RoutingPolicy) {
+        store.putStrings(routingValues(policy))
+    }
+
+    internal fun transferValues(settings: VpnSettingsSnapshot): Map<String, String?> {
+        require("com.g2ray.client" !in settings.routingPolicy.excludedPackages)
+        return routingValues(settings.routingPolicy) + mapOf(
+            PREF_VPN_ENGINE_MODE to settings.mode.storageValue,
+            PREF_FAST_DNS_ENABLED to settings.fastDnsEnabled.toString(),
+            PREF_IPV4_ONLY_ENABLED to settings.ipv4OnlyEnabled.toString(),
+            PREF_DPI_COMPATIBILITY_ENABLED to settings.dpiCompatibilityEnabled.toString(),
+            PREF_AUTO_ROUTE_OPTIMIZATION_ENABLED to settings.autoRouteOptimizationEnabled.toString(),
+            PREF_SEAMLESS_FAILOVER_ENABLED to settings.seamlessFailoverEnabled.toString(),
+            PREF_STANDBY_ACCOUNT_ID to settings.standbyAccountId
+        )
+    }
+
+    private fun routingValues(policy: RoutingPolicy): Map<String, String> {
         val validated = validateRoutingPolicy(policy)
-        store.putStrings(mapOf(
+        return mapOf(
             "vpn_bypass_ir" to validated.bypassIranianDomains.toString(),
             "vpn_bypass_domains" to JSONArray(validated.bypassDomains).toString(),
             "vpn_excluded_packages" to JSONArray(validated.excludedPackages.sorted()).toString(),
             "vpn_custom_routing_enabled" to validated.customRulesEnabled.toString(),
             "vpn_custom_routing_rules" to RoutingRules.format(validated.customRules)
-        ))
+        )
     }
 
     private fun validateRoutingPolicy(policy: RoutingPolicy): RoutingPolicy {

@@ -17,6 +17,12 @@
 -keep enum com.g2ray.client.model.CodespaceWakeMode { *; }
 -keep enum com.g2ray.client.model.ApiKeyKind { *; }
 -keep enum com.g2ray.client.model.Transport { *; }
+-keep class com.g2ray.client.data.PortableSetup { *; }
+-keep class com.g2ray.client.vpn.VpnSettingsSnapshot { *; }
+-keep class com.g2ray.client.vpn.RoutingPolicy { *; }
+-keep class com.g2ray.client.vpn.RoutingRule { *; }
+-keep enum com.g2ray.client.vpn.RoutingAction { *; }
+-keep enum com.g2ray.client.model.VpnEngineMode { *; }
 
 # Optional compile-time annotations and alternative desktop TLS providers are
 # referenced by dependencies but are not packaged or selected on Android.

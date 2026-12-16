@@ -5,6 +5,8 @@ import com.g2ray.client.network.SyncBinding
 import com.g2ray.client.network.SyncPlan
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
+import com.g2ray.client.vpn.VpnEnginePreferences
+import com.g2ray.client.vpn.VpnSettingsSnapshot
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -178,7 +180,8 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         profiles: List<StoredG2RayProfile> = _profiles.value,
         selection: ActiveSelection = _activeSelection.value,
         workerControlPlane: WorkerControlPlane? = _workerControlPlane.value,
-        sync: Map<String, SyncBinding> = bindings
+        sync: Map<String, SyncBinding> = bindings,
+        restoredSettings: Map<String, String?> = emptyMap()
     ) {
         check(!writesBlockedByLoadError) {
             _loadError.value ?: "Saved account data failed to load; refusing to overwrite it."
@@ -202,6 +205,7 @@ class AccountRepository(private val store: SecureKeyValueStore) {
             "schema_version" to "1"
         )
         if (next != bindings) changes["config_sync_json"] = next.takeIf { it.isNotEmpty() }?.let(syncAdapter::toJson)
+        changes.putAll(restoredSettings)
         store.putStrings(changes)
         bindings = next
         _pairedIds.value = next.keys
@@ -210,6 +214,40 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         _profiles.value = profiles
         _activeSelection.value = selection
         _workerControlPlane.value = workerControlPlane
+    }
+
+    @Synchronized
+    internal fun transferSnapshot(): PortableSetup {
+        check(savedDataReady.value && loadError.value == null)
+        val settings = VpnEnginePreferences(store).readSettings()
+        val configs = _profiles.value.map { p ->
+            // Network timings and failure history belong to the old phone.
+            StoredG2RayProfile(p.id, p.accountId, p.displayName, p.rawUri, p.transport, p.address,
+                p.port, p.sni, p.hostHeader, p.path, p.isDefault, p.createdAt, p.updatedAt)
+        }
+        val owners = _accounts.value.map { account ->
+            account.copy(lastHealthAt = null, lastRouteReady = null, lastWorkerMessage = null,
+                retentionExpiresAt = null, quotaResetEstimateUtc = null,
+                lastSelectedProfileId = account.lastSelectedProfileId?.takeIf { id ->
+                    configs.any { it.id == id && it.accountId == account.id }
+                })
+        }
+        return PortableSetup(owners, _apiKeys.value, configs, _activeSelection.value,
+            _workerControlPlane.value, bindings, settings.copy(diagnosticsEnabled = false))
+    }
+
+    @Synchronized
+    internal fun restoreTransfer(setup: PortableSetup): VpnSettingsSnapshot {
+        val prefs = VpnEnginePreferences(store)
+        check(savedDataReady.value && loadError.value == null && legacyProfileForRecovery.value == null)
+        check(_accounts.value.isEmpty() && _profiles.value.isEmpty() && _apiKeys.value.isEmpty() &&
+            _workerControlPlane.value == null && bindings.isEmpty() &&
+            _activeSelection.value == ActiveSelection(null, null, null) && prefs.readSettings() == VpnSettingsSnapshot())
+        setup.validate()
+        val settings = setup.settings.copy(diagnosticsEnabled = false)
+        commitState(setup.accounts, setup.keys, setup.profiles, setup.selection, setup.worker,
+            setup.bindings, prefs.transferValues(settings))
+        return settings
     }
 
     @Synchronized internal fun pairing(id: String) = bindings[id]

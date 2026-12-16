@@ -620,10 +620,24 @@ class G2RayViewModel internal constructor(
             // A fixed score penalty cannot protect a proven download when ping
             // differences are large. Only promote another measured route then.
             val requireTransfer = currentFailed || hasEvidence
+            // A small upload often fits in one or two POSTs. It cannot establish that
+            // dropping the selected XHTTP tuning on the identical edge is an upgrade.
+            val preserveExtraFor = current?.second?.takeIf {
+                !currentFailed && it.transport == Transport.XHTTP &&
+                    it.xhttpExtraJson?.let { json -> org.json.JSONObject(json).has("scMaxEachPostBytes") } == true &&
+                    (!hasEvidence || (transfers[selectedId]?.uploadBps ?: 0L) > 0L)
+            }?.let { VlessUriParser.semanticRouteKey(it.copy(xhttpExtraJson = null)) }
             fun score(route: Triple<StoredG2RayProfile, G2RayProfile, XrayDelaySummary>) =
                 routeOptimizationComparisonScore(route.third, route.second.transport, transfers[route.first.id], hasEvidence)
             val best = confirmed.asSequence()
                 .filterNot { failed(it.first) }
+                .filterNot { (stored, profile, _) ->
+                    if (preserveExtraFor == null || profile.xhttpExtraJson != null ||
+                        VlessUriParser.semanticRouteKey(profile) != preserveExtraFor) return@filterNot false
+                    val selectedRate = transfers[selectedId]?.downloadBps ?: 0L
+                    val candidateRate = transfers[stored.id]?.downloadBps ?: 0L
+                    candidateRate <= selectedRate + selectedRate / 10
+                }
                 .filter { !requireTransfer || transfers[it.first.id]?.success == true }
                 .minByOrNull(::score) ?: return null
             if (current == null || currentFailed || current.first.id == best.first.id) return best.first
@@ -824,6 +838,43 @@ class G2RayViewModel internal constructor(
         return job
     }
 
+    private fun publishSettings(settings: VpnSettingsSnapshot) {
+        _vpnEngineMode.value = settings.mode
+        _fastDnsEnabled.value = settings.fastDnsEnabled
+        _ipv4OnlyEnabled.value = settings.ipv4OnlyEnabled
+        _dpiCompatibilityEnabled.value = settings.dpiCompatibilityEnabled
+        _autoRouteOptimizationEnabled.value = settings.autoRouteOptimizationEnabled
+        _seamlessFailoverEnabled.value = settings.seamlessFailoverEnabled
+        _standbyAccountId.value = settings.standbyAccountId
+        _routingPolicy.value = settings.routingPolicy
+        _diagnosticsEnabled.value = settings.diagnosticsEnabled
+        com.g2ray.client.vpn.DiagnosticEvents.setEnabled(settings.diagnosticsEnabled)
+        _preferenceLoadError.value = null
+    }
+
+    internal fun restorePhoneSetup(setup: com.g2ray.client.data.PortableSetup, complete: (Boolean) -> Unit) {
+        if (!configurationMutationAllowedNow() || _isReloadingSavedData.value) {
+            complete(false)
+            return
+        }
+        launchConfigurationMutation("restore phone setup", mutation = {
+            try {
+                repository.restoreTransfer(setup)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Parser exceptions can include fields from the encrypted file.
+                error("Could not restore. A fresh installation with default settings is required.")
+            }
+        }) { result ->
+            result.onSuccess {
+                publishSettings(it)
+                _statusMessage.value = "Phone setup restored. Review routing before connecting."
+            }
+            complete(result.isSuccess)
+        }
+    }
+
     fun reloadSavedData() {
         if (_isReloadingSavedData.value || configurationMutationJob?.isActive == true) {
             _statusMessage.value = "Wait for the current settings operation to finish."
@@ -843,17 +894,7 @@ class G2RayViewModel internal constructor(
             }
         ) { result ->
             result.onSuccess { settings ->
-                _vpnEngineMode.value = settings.mode
-                _fastDnsEnabled.value = settings.fastDnsEnabled
-                _ipv4OnlyEnabled.value = settings.ipv4OnlyEnabled
-                _dpiCompatibilityEnabled.value = settings.dpiCompatibilityEnabled
-                _autoRouteOptimizationEnabled.value = settings.autoRouteOptimizationEnabled
-                _seamlessFailoverEnabled.value = settings.seamlessFailoverEnabled
-                _standbyAccountId.value = settings.standbyAccountId
-                _routingPolicy.value = settings.routingPolicy
-                _diagnosticsEnabled.value = settings.diagnosticsEnabled
-                com.g2ray.client.vpn.DiagnosticEvents.setEnabled(settings.diagnosticsEnabled)
-                _preferenceLoadError.value = null
+                publishSettings(settings)
                 _statusMessage.value = repository.loadError.value ?: "Saved settings reloaded."
             }
             result.onFailure { failure ->

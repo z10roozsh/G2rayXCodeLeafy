@@ -21,6 +21,7 @@ __pycache__/
 /.env.*
 /.dev.vars*
 *.jks
+*.g2raybackup
 *.keystore
 *.p12
 *.pfx

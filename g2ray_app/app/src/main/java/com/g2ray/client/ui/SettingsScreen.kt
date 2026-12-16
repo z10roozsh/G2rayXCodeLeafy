@@ -287,6 +287,7 @@ fun AccountsScreen(
                     Button(onClick = onAddAccount) {
                         Text("Add First Codespace")
                     }
+                    PhoneTransferButton(viewModel, exporting = false)
                 }
             }
         } else {
@@ -308,6 +309,7 @@ fun AccountsScreen(
                     color = if (controlPlane == null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 standbyError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                PhoneTransferButton(viewModel, exporting = true)
                 val paired by viewModel.repository.pairedIds.collectAsStateWithLifecycle()
                 if (paired.isNotEmpty()) {
                     OutlinedButton(onClick = { paired.forEach { viewModel.configSync.fetch(it) } }) {

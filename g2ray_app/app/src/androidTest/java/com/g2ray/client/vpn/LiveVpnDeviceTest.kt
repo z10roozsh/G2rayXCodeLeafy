@@ -1,5 +1,8 @@
 package com.g2ray.client.vpn
 
+import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.data.PhoneTransfer
+import com.g2ray.client.data.SecureKeyValueStore
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -587,6 +590,41 @@ class LiveVpnDeviceTest {
     fun selectedProfileStartsWithSmallProbes() = runLiveTest(startupOnly = true)
 
     @Test
+    fun phoneSetupRoundTripsInMemoryOnly() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("liveVpn") == "true" && args.getString("checkPhoneTransfer") == "true")
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = app.accountRepository
+        val original = repo.transferSnapshot()
+        val output = java.io.ByteArrayOutputStream()
+        val code = PhoneTransfer.write(original, output)
+        val restored = PhoneTransfer.read(output.toByteArray().inputStream(), code)
+        val local = object : SecureKeyValueStore {
+            private val values = mutableMapOf<String, String?>()
+            override fun getString(key: String, defaultValue: String?) = values[key] ?: defaultValue
+            override fun putString(key: String, value: String?) { values[key] = value }
+            override fun putStrings(values: Map<String, String?>) { this.values.putAll(values) }
+            override fun remove(vararg keys: String) { keys.forEach(values::remove) }
+        }
+        AccountRepository(local).restoreTransfer(restored)
+        val result = AccountRepository(local).transferSnapshot()
+        check(original.profiles == result.profiles && original.accounts == result.accounts)
+        check(original.selection == result.selection && original.settings == result.settings)
+        check(original.keys == result.keys && original.worker == result.worker)
+        check(original.bindings.keys == result.bindings.keys)
+        original.bindings.forEach { (id, a) ->
+            val b = result.bindings.getValue(id)
+            check(a.space == b.space && a.port == b.port && a.secret == b.secret && a.etag == b.etag &&
+                a.managedIds == b.managedIds && a.automatic == b.automatic)
+        }
+        val binding = result.bindings.getValue(requireNotNull(result.selection.accountId))
+        check(binding.space == args.getString("expectedCodespace"))
+        report("event=phone_transfer accounts=${result.accounts.size} profiles=${result.profiles.size} " +
+            "pairings=${result.bindings.size} managed=${binding.managedIds.size} " +
+            "credentials_match=true routing_match=true memory_only=true")
+    }
+
+    @Test
     fun selectedProfileUsesLiveBackupsWithPrimaryUnavailable() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Explicit same-account edge failure test required",
@@ -606,6 +644,8 @@ class LiveVpnDeviceTest {
         val local = saved.filter { it.accountId == selected.accountId }
         val binding = repo.pairing(selected.accountId)
         val paired = args.getString("pairedEdge") == "true"
+        val selectAfterPass = args.getString("selectVerifiedUploadVariant") == "true"
+        require(!selectAfterPass || (paired && selected.transport == Transport.XHTTP))
         val source = if (paired) {
             require(binding != null && binding.space == expected)
             val base = VlessUriParser.semanticRouteKey(selectedProfile.copy(xhttpExtraJson = null))
@@ -650,6 +690,22 @@ class LiveVpnDeviceTest {
             if (completed) check(selectionSame && current == settings && profilesSame) {
                 "Saved selection, profiles or settings changed during failure test"
             }
+        }
+        if (selectAfterPass) {
+            val sync = requireNotNull(binding)
+            val extra = org.json.JSONObject(requireNotNull(source.xhttpExtraJson))
+            check(extra.getInt("scMaxEachPostBytes") == 60000 && extra.getInt("scMinPostsIntervalMs") == 10)
+            check(extra.getJSONObject("xmux").getInt("maxConnections") == 3)
+            val target = local.single { it.id in sync.managedIds && it.rawUri == source.rawUri }
+            val result = runBlocking { ConfigSync().fetch(sync.pair(), requireNotNull(sync.etag)) }
+            check(result == SyncResult.Status.Current)
+            check(repo.pairing(selected.accountId) === sync && prefs.readSettings() == settings)
+            check(repo.selectMeasuredProfile(target, selection))
+            check(repo.reloadSavedData() && repo.activeSelection.value == selection.copy(profileId = target.id))
+            check(repo.profiles.value.map { it.id to it.rawUri } == saved.map { it.id to it.rawUri })
+            check(prefs.readSettings() == settings)
+            report("event=selected_verified_upload_variant same_edge=true paired_current=true " +
+                "saved_unchanged=true settings_unchanged=true")
         }
     }
 

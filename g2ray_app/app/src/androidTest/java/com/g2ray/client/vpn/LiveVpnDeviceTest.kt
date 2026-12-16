@@ -587,6 +587,51 @@ class LiveVpnDeviceTest {
     fun selectedProfileStartsWithSmallProbes() = runLiveTest(startupOnly = true)
 
     @Test
+    fun selectedProfileUsesLiveBackupsWithPrimaryUnavailable() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Explicit same-account edge failure test required",
+            args.getString("liveVpn") == "true" && args.getString("liveEdgeFailure") == "true")
+        require(args.getString("transport") == null && args.getString("sameEdgeComparison") == null &&
+            args.getString("xhttpTuning") == null && args.getString("smallProbesOnly") == "true")
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = app.accountRepository
+        val selection = repo.activeSelection.value
+        val saved = repo.profiles.value
+        val prefs = VpnEnginePreferences(app.secureStore)
+        val settings = prefs.readSettings()
+        require(settings.seamlessFailoverEnabled && settings.mode == engineFromTestArgument(args.getString("engine")))
+        val selected = saved.single { it.id == selection.profileId && it.accountId == selection.accountId }
+        val source = VlessUriParser.parse(selected.rawUri).getOrThrow()
+        val expected = requireNotNull(args.getString("expectedCodespace"))
+        assertExpectedDirectWake(app, expected, selected.accountId, source)
+        val eligible = saved.filter { it.accountId == selected.accountId }.mapNotNull {
+            VlessUriParser.parse(it.rawUri).getOrNull()
+        }.filter {
+            CodespaceProfileIdentity.matches(it, expected) && VlessUriParser.isUsablePublicIpv4(it.address) &&
+                VlessUriParser.transportTemplateKey(it) == VlessUriParser.transportTemplateKey(source)
+        }.map { it.address }.toSet()
+        require(source.address in eligible && eligible.size >= 2)
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        require(cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false)
+        require(ConnectionCheck.canCheckDownload(settings.routingPolicy))
+        try {
+            LivePrimaryFailure(source.address, eligible).use { fault ->
+                runLiveTest(phaseComparison = true, primaryFailure = fault, acceptanceCheck = { _, _ ->
+                    fault.verify(requireNotNull(SocketProtector.vpnService), source)
+                    report("event=live_edge_failure verified=true compatible=${eligible.size} " +
+                        "loaded=${fault.loaded} rejected=${fault.rejected.get()} core_starts=1")
+                })
+            }
+        } finally {
+            check(repo.activeSelection.value == selection && prefs.readSettings() == settings &&
+                repo.profiles.value.associate { it.id to it.rawUri } == saved.associate { it.id to it.rawUri }) {
+                "Saved selection, profiles or settings changed during failure test"
+            }
+            report("event=live_edge_preservation profiles=${saved.size} selection_unchanged=true settings_unchanged=true")
+        }
+    }
+
+    @Test
     fun selectedProfileComparesConnectionPhases() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Requires explicit live comparison", args.getString("liveVpn") == "true" &&
@@ -1582,6 +1627,7 @@ class LiveVpnDeviceTest {
         videoOnly: Boolean = false,
         naturalIdleWake: Boolean = false,
         standbyControl: CodespaceStandby? = null,
+        primaryFailure: LivePrimaryFailure? = null,
         acceptanceCheck: (suspend (Context, OkHttpClient) -> Unit)? = null
     ) = runBlocking {
         val args = InstrumentationRegistry.getArguments()
@@ -1727,6 +1773,18 @@ class LiveVpnDeviceTest {
                 }
         }
         try {
+            if (primaryFailure != null) {
+                check(SocketProtector.vpnService == null)
+                scenario.onActivity { activity ->
+                    activity.startService(Intent(activity, G2RayVpnService::class.java).apply {
+                        action = G2RayVpnService.ACTION_REFRESH_POLICY
+                    })
+                }
+                withTimeout(5_000L) {
+                    while (SocketProtector.vpnService == null) delay(25)
+                }
+                primaryFailure.install(requireNotNull(SocketProtector.vpnService))
+            }
             val startedAt = SystemClock.elapsedRealtime()
             scenario.onActivity { activity ->
                 if (uiStart) {
@@ -1933,6 +1991,8 @@ class LiveVpnDeviceTest {
                     withTimeout(15_000L) {
                         VpnStateRepository.state.first { it.tunnelState == TunnelState.Disconnected }
                     }
+                } else if (primaryFailure != null && SocketProtector.vpnService != null) {
+                    context.stopService(Intent(context, G2RayVpnService::class.java))
                 }
             } finally {
                 try {

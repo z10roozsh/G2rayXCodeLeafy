@@ -41,7 +41,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.configSync.refreshActiveIfDue()
         // Re-check a tunnel after the user returns from another app. The
         // foreground service remains the owner of recovery; this only asks it
         // to verify the existing live route and repair it if necessary.
@@ -65,6 +64,9 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    viewModel.configSync.refreshOnForeground(tileConnectRequest.intValue > 0, VpnStateRepository.state)
+                }
                 viewModel.measurementNetworkKey.filterNotNull().collect {
                     viewModel.autoOptimizeRoutesIfNeeded()
                 }

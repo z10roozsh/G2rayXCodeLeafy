@@ -5,7 +5,16 @@ import com.g2ray.client.data.AccountRepository
 import com.g2ray.client.data.AccountRepositoryTest.InMemorySecureStore
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.ui.ConfigSyncController
+import com.g2ray.client.model.AppConnectionState
+import com.g2ray.client.model.RouteState
+import com.g2ray.client.model.TunnelState
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -122,6 +131,53 @@ class ConfigSyncTest {
         assertTrue(next.added.isEmpty())
         assertEquals(1, next.unchanged)
         assertEquals(current.single().id, next.managed.single())
+    }
+
+    @Test fun tileSyncWaitsForVerifiedPrimaryAndDoesNotOutliveTheVisit() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Disabled, ""))
+        var calls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            Response.Builder().request(chain.request()).code(304).message("Not modified")
+                .protocol(Protocol.HTTP_1_1).body("".toResponseBody()).build()
+        }.build()
+        try {
+            val controller = ConfigSyncController(repo, this, ConfigSync(client)) { false }
+            fun foreground(tile: Boolean) = launch(start = CoroutineStart.UNDISPATCHED) {
+                controller.refreshOnForeground(tile, state)
+            }
+            val visit = foreground(true)
+            assertTrue(visit.isActive)
+            state.value = state.value.copy(tunnelState = TunnelState.Starting)
+            yield()
+            assertTrue(visit.isActive)
+            visit.cancelAndJoin()
+            val stale = foreground(false)
+            val other = repo.addAccount("Other", "", "other-space")
+            repo.selectAccount(other.id)
+            state.value = state.value.copy(tunnelState = TunnelState.Connected, tunnelVerified = true)
+            withTimeout(5_000L) { stale.join() }
+            assertTrue(controller.results.value.isEmpty())
+            repo.selectAccount(id)
+            state.value = state.value.copy(tunnelState = TunnelState.Starting, tunnelVerified = false)
+            val resumed = foreground(false)
+            state.value = state.value.copy(tunnelState = TunnelState.Connected)
+            yield()
+            assertTrue(resumed.isActive)
+            state.value = state.value.copy(tunnelVerified = true, usingStandby = true)
+            yield()
+            assertTrue(resumed.isActive)
+            assertNull(controller.results.value[id])
+            state.value = state.value.copy(usingStandby = false)
+            withTimeout(5_000L) { resumed.join() }
+            coroutineContext[kotlinx.coroutines.Job]!!.children.toList().forEach { it.join() }
+            assertEquals(1, calls)
+            assertEquals(SyncResult.Status.Current.text, controller.results.value.getValue(id).message)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
     }
 
     @Test fun transientFailureRetriesSoonerAndPendingPreviewSurvivesManualChecks() = runBlocking {

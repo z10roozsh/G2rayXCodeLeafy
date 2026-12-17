@@ -2,6 +2,8 @@ package com.g2ray.client.ui
 
 import android.os.SystemClock
 import com.g2ray.client.data.AccountRepository
+import com.g2ray.client.model.AppConnectionState
+import com.g2ray.client.model.TunnelState
 import com.g2ray.client.network.ConfigSync
 import kotlinx.coroutines.sync.withPermit
 import com.g2ray.client.network.SyncPair
@@ -14,7 +16,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,6 +50,20 @@ internal class ConfigSyncController(
     fun clear(id: String) {
         jobs.remove(id)?.cancel()
         _results.update { it - id }
+    }
+
+    suspend fun refreshOnForeground(connectRequested: Boolean, state: StateFlow<AppConnectionState>) {
+        val id = repository.activeSelection.value.accountId ?: return
+        if (repository.pairing(id)?.automatic != true) return
+        // A tile launch can arrive while the old physical network is still the default.
+        // Wait only for this foreground visit, without delaying startup or polling.
+        if (connectRequested || state.value.tunnelState !in setOf(
+                TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error
+            )
+        ) {
+            state.first { it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby }
+        }
+        if (repository.activeSelection.value.accountId == id) refreshActiveIfDue()
     }
 
     fun refreshActiveIfDue() {

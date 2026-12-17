@@ -813,10 +813,13 @@ class LiveVpnDeviceTest {
         assertTrue("A VPN-off cellular baseline is required",
             physical?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
                 !physical.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+        // Keep both samples on the same literal IPv4 even where one observer is unreachable.
+        val observer = args.getString("egressTraceIp") ?: "1.1.1.1"
+        require(observer == "1.1.1.1" || observer == "1.0.0.1")
         val physicalClient = OkHttpClient.Builder().proxy(Proxy.NO_PROXY).strictSyntheticRequests()
             .callTimeout(12, TimeUnit.SECONDS).build()
         val before = try {
-            observeIpv4Egress(physicalClient)
+            observeIpv4Egress(physicalClient, observer)
         } finally {
             physicalClient.connectionPool.evictAll()
         }
@@ -830,7 +833,7 @@ class LiveVpnDeviceTest {
         }
         runLiveTest(acceptanceCheck = { _, client ->
             withContext(Dispatchers.IO) {
-                val after = observeIpv4Egress(client)
+                val after = observeIpv4Egress(client, observer)
                 assertTrue("The tunneled request was observed at the same public IPv4 as the cellular baseline",
                     before.ip != after.ip)
                 val link = requireNotNull(connectivity.getLinkProperties(connectivity.activeNetwork))
@@ -840,16 +843,16 @@ class LiveVpnDeviceTest {
                 verifyUdpDnsCapture(timeoutMs = 7_000)
                 report("event=egress_verified physical_ip_reused=false " +
                     "physical_country=${before.country} vpn_country=${after.country} " +
-                    "vpn_dns_link_configured=true test_net_udp_dns_captured=true")
+                    "vpn_dns_link_configured=true test_net_udp_dns_captured=true observer=$observer")
             }
         })
     }
 
     private data class Ipv4Egress(val ip: String, val country: String)
 
-    private fun observeIpv4Egress(client: OkHttpClient): Ipv4Egress {
+    private fun observeIpv4Egress(client: OkHttpClient, observer: String = "1.1.1.1"): Ipv4Egress {
         // Literal IPv4 separates egress observation from DNS availability and cache state.
-        val request = Request.Builder().url("https://1.1.1.1/cdn-cgi/trace")
+        val request = Request.Builder().url("https://$observer/cdn-cgi/trace")
             .header("Cache-Control", "no-store").build()
         return client.newCall(request).execute().use { response ->
             assertEquals("IPv4 observer did not return a successful trace", 200, response.code)

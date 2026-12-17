@@ -778,6 +778,9 @@ billing restriction. No account is started or stopped by quota ordering.
 The opt-in `LiveVpnDeviceTest#selectedProfileChangesIpv4EgressAndCapturesUdpDns`
 check requires a VPN-off cellular baseline. Pass `liveEgress=true`,
 `liveVpn=true`, `smallProbesOnly=true`, and the engine and transport to test.
+The observer defaults to `1.1.1.1`. If that address is unavailable on cellular,
+record the baseline failure and run a separate comparison with
+`egressTraceIp=1.0.0.1`. Both legs must use the same HTTPS observer.
 It compares HTTPS-observed IPv4 before and after VPN verification and requires
 that the same UDP DNS query to a reserved address receive no answer off VPN
 and a valid answer on VPN. This does not test browser DoH or IPv6 leakage.

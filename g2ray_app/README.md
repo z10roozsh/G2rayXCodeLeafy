@@ -116,7 +116,8 @@ required. For manual setup or custom ports:
 4. **Auto-sync new configs on app open** starts checked for a new pairing. You
    can turn it off before applying or later in Configs. It checks only the
    selected paired account on app open or selection, normally at most once every 15 minutes
-   within the process. An unavailable host can be checked again after one
+   within the process. On a Quick Settings launch it waits for the verified
+   primary tunnel while the app is visible. An unavailable host can be checked again after one
    minute. There is no periodic job and no workspace wake. It can add new profiles when settings
    are writable. During an active tunnel or for replacements/removals it stages
    a review instead. Use **Sync account** in Configs or **Sync all paired accounts**

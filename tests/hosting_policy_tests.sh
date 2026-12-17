@@ -101,6 +101,9 @@ pass 'Setup idle estimate is scoped, timezone-aware and read-only, including aft
         visibility=public
     }
     if config_sync_public_access restore; then fail 'Unpaired workspace exposed a sync port'; fi
+    if pair_android_sync </dev/null >/dev/null; then fail 'Non-interactive pairing accepted'; fi
+    if config_sync_public_access setup </dev/null >/dev/null; then fail 'Headless setup published a port'; fi
+    [[ ! -f "$DATA_DIR/config-sync.public" ]] || fail 'Headless pairing wrote a marker'
     if config_sync_public_access remember; then fail 'Private port authorized future public access'; fi
     visibility=public
     config_sync_public_access remember >/dev/null || fail 'Explicit opt-in was rejected'

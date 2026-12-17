@@ -93,6 +93,12 @@ the export declares a different `ws_port` (1024-65535, distinct from sync).
 When using a custom WS port, set `G2RAY_WS_PORT` consistently, regenerate the
 export and update both ends. Custom fronts remain manual.
 
+For first setup, use **22 > Pair Android config sync** in a private Codespace
+terminal. Confirm publication only if you want this workspace's authenticated
+HTTPS export accessible on port 8088. Scan the private QR as in step 3.
+The GitHub wake token alone cannot authorize sync. No existing VLESS profile is
+required. For manual setup or custom ports:
+
 1. In the workspace run `bash g2ray.sh --config-sync enable`. This creates a
    private key under data and verifies a loopback listener on port 8088.
    `--config-sync status` checks the listener. To change the port, set
@@ -103,11 +109,13 @@ export and update both ends. Custom fronts remain manual.
    workspace you control; check the listener and remove forwarding after testing.
 3. In a private terminal run `bash g2ray.sh --config-sync pair`. The QR and URI
    grant read access to configs. Never post them, share a screenshot or put
-   them in a repository. In the matching saved account's **Configs > Import**
-   scan the QR or paste the code and tap **Parse Configs**. Check the workspace,
+   them in a repository. In the matching account's **Configs** (or **Pair or import
+   configs**) choose **Pair & sync configs** and scan the QR. Alternatively paste
+   the code via Import and tap **Parse Configs**. Check the workspace,
    ports and counts. Disconnect before applying changes and tap **Apply sync**.
-4. **Auto-sync new configs on app open** is optional. It checks only the
-   selected paired account on app open, normally at most once every 15 minutes
+4. **Auto-sync new configs on app open** starts checked for a new pairing. You
+   can turn it off before applying or later in Configs. It checks only the
+   selected paired account on app open or selection, normally at most once every 15 minutes
    within the process. An unavailable host can be checked again after one
    minute. There is no periodic job and no workspace wake. It can add new profiles when settings
    are writable. During an active tunnel or for replacements/removals it stages

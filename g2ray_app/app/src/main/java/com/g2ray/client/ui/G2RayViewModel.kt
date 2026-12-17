@@ -1556,6 +1556,7 @@ class G2RayViewModel internal constructor(
                     routeReady = false,
                     activeProfileId = repository.activeSelection.value.profileId
                 )
+                configSync.refreshActiveIfDue()
             }
         }
     }

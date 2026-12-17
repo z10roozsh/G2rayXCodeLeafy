@@ -394,7 +394,12 @@ fun AccountsScreen(
                                 ) {
                                     Icon(Icons.Default.NetworkPing, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Configs (${accountProfs.size})", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        if (accountProfs.isEmpty() && account.id !in paired &&
+                                            account.enabled && !account.codespaceName.isNullOrBlank()
+                                        ) "Pair or import configs" else "Configs (${accountProfs.size})",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
                                 }
                             }
                             Row {
@@ -915,6 +920,7 @@ fun ProfilesScreen(
     val accountProfiles = ProfileHealth.sortForBrowsing(
         profiles.filter { it.accountId == accountId }, networkKey = measurementNetworkKey
     )
+    val canPair = account?.enabled == true && !account.codespaceName.isNullOrBlank()
     var profilePendingDelete by remember { mutableStateOf<StoredG2RayProfile?>(null) }
 
     Scaffold(
@@ -941,9 +947,13 @@ fun ProfilesScreen(
                     .padding(paddingValues),
                 contentAlignment = Alignment.Center
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    ConfigSyncPanel(viewModel, accountId)
-                    Text("No VLESS profiles configured.", style = MaterialTheme.typography.bodyLarge)
+                Column(
+                    modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("No saved configs", style = MaterialTheme.typography.bodyLarge)
+                    ConfigSyncPanel(viewModel, accountId, offerPairing = canPair)
                     Spacer(modifier = Modifier.height(8.dp))
                     Button(onClick = onImportProfile) {
                         Text("Import Profiles")
@@ -959,7 +969,7 @@ fun ProfilesScreen(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                ConfigSyncPanel(viewModel, accountId)
+                ConfigSyncPanel(viewModel, accountId, offerPairing = canPair)
                 accountProfiles.forEach { profile ->
                     val isActive = profile.id == activeSelection.profileId
                     val delayState = delayStates[profile.id]

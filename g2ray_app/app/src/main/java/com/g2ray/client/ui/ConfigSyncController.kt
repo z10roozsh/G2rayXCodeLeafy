@@ -63,7 +63,10 @@ internal class ConfigSyncController(
         }
         val previous = repository.pairing(id)
         val pair = try {
-            if (code != null) SyncPair.parse(code) else previous?.pair() ?: return
+            if (code != null) SyncPair.parse(code) else previous?.pair() ?: run {
+                if (!automatic) show(id, SyncView("Pair this account with its private sync QR first.", error = true))
+                return
+            }
         } catch (_: Exception) {
             show(id, SyncView("Invalid pairing code.", error = true))
             return
@@ -73,6 +76,9 @@ internal class ConfigSyncController(
             show(id, SyncView("Choose the matching enabled Codespace.", error = true))
             return
         }
+        // The initial QR is a preview, never permission to write. Only an existing
+        // opt-in may apply additive changes without a separate confirmation.
+        if (automatic && (code != null || previous?.automatic != true)) return
         val before = repository.profiles.value.filter { it.accountId == id }
         val etag = if (code == null && before.isNotEmpty()) previous?.etag else null
         show(id, SyncView("Checking configs...", busy = true))
@@ -90,7 +96,8 @@ internal class ConfigSyncController(
                     is SyncResult.Status -> show(id, SyncView(result.text, error = result != SyncResult.Status.Current))
                     is SyncResult.Bundle -> {
                         val plan = withContext(Dispatchers.Default) { SyncPlan.stage(id, previous, pair, before, result) }
-                        if (automatic && plan.additive && writable()) {
+                        if (automatic && plan.additive && writable() &&
+                            repository.activeSelection.value.accountId == id) {
                             withContext(Dispatchers.IO) { repository.applySync(plan, true) }
                             show(id, SyncView("Auto-sync: ${plan.summary}"))
                         } else {

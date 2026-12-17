@@ -1,5 +1,8 @@
 package com.g2ray.client.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -7,15 +10,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 
 @Composable
-internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = null) {
+internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = null, offerPairing: Boolean = false) {
     val sync = vm.configSync
     val paired by vm.repository.pairedIds.collectAsStateWithLifecycle()
     val states by sync.results.collectAsStateWithLifecycle()
     val result = states[id]
     val binding = if (id in paired) vm.repository.pairing(id) else null
-    if (binding == null && result == null) return
+    if (binding == null && result == null && !offerPairing) return
     val plan = result?.plan
     if (label != null && result == null) return
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -25,9 +30,9 @@ internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = nu
                 color = if (it.error) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
         }
         if (plan != null) {
-            var auto by remember(plan) { mutableStateOf(binding?.automatic == true) }
+            var auto by remember(plan) { mutableStateOf(plan.previous?.automatic ?: true) }
             Text("${plan.pair.space} : ${plan.pair.port}  /  ${plan.ports}")
-            var keepRetired by remember(plan) { mutableStateOf(false) }
+            var keepRetired by remember(plan) { mutableStateOf(true) }
             if (!plan.additive) Text("Only previously synced configs will be updated or retired.")
             if (plan.retire.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -42,6 +47,19 @@ internal fun ConfigSyncPanel(vm: G2RayViewModel, id: String, label: String? = nu
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = { sync.apply(id, plan, auto, keepRetired) }) { Text("Apply sync") }
                 TextButton(onClick = { sync.clear(id) }) { Text("Cancel") }
+            }
+        } else if (offerPairing && binding == null && result?.busy != true) {
+            val scanner = rememberLauncherForActivityResult(ScanContract()) { scan ->
+                scan.contents?.let { sync.fetch(id, it) }
+            }
+            OutlinedButton(onClick = {
+                scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setPrompt("Scan the private Codespace pairing QR").setBeepEnabled(false)
+                    .setOrientationLocked(false))
+            }) {
+                Icon(Icons.Default.QrCodeScanner, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Pair & sync configs")
             }
         } else if (binding != null && label == null) {
             val enabled = result?.busy != true

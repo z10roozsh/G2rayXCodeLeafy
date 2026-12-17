@@ -18,6 +18,20 @@ SPEC.loader.exec_module(sync)
 
 
 class SyncLifecycleTest(unittest.TestCase):
+    def test_check_export_is_read_only_and_never_discloses_a_pairing_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key, bundle = Path(tmp) / "key", Path(tmp) / "bundle"
+            cmd = [sys.executable, "-I", "-B", sync.__file__, "check-export",
+                   "--key-file", str(key), "--bundle", str(bundle), "--name", "demo-space", "--port", "8088"]
+            for name, expected in (("other-space", False), ("demo-space", True)):
+                bundle.write_text(json.dumps({"schema_version": 2, "codespace_name": name,
+                                              "configs": ["vless://sensitive"]}))
+                result = subprocess.run(cmd, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode == 0, expected)
+                self.assertFalse(key.exists())
+                self.assertEqual(result.stdout, b"")
+                self.assertNotIn(b"sensitive", result.stderr)
+
     def test_opt_in_resume_rotation_and_disable(self):
         with tempfile.TemporaryDirectory() as tmp:
             key = Path(tmp) / "config-sync.key"

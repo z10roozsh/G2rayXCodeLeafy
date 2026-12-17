@@ -27,6 +27,81 @@ import java.security.MessageDigest
 /** Operator-only additive sync. A raw export never belongs in arguments, logs or shared storage. */
 @RunWith(AndroidJUnit4::class)
 class CodespaceImportDeviceTest {
+    /** No saved UUID exists on first pairing. Pin the complete export from an independent SSH read. */
+    @Test fun pairEmptyAccountFromVerifiedExport() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("liveFirstPair") == "true")
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val input = File(app.cacheDir, "g2ray-first-pair.private")
+        val (code, digest) = try {
+            require(input.isFile && input.length() in 64L..1200L)
+            val lines = input.readLines(Charsets.US_ASCII)
+            require(lines.size == 2 && lines[1].matches(Regex("[a-f0-9]{64}")))
+            lines[0] to lines[1]
+        } finally {
+            check(!input.exists() || input.delete())
+        }
+        val pair = SyncPair.parse(code)
+        require(pair.space == args.getString("expectedCodespace"))
+        val network = app.getSystemService(ConnectivityManager::class.java)
+        fun stopped() = SocketProtector.vpnService == null &&
+            network.getNetworkCapabilities(network.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false &&
+            VpnStateRepository.state.value.tunnelState in setOf(TunnelState.Disabled, TunnelState.Disconnected)
+        val repo = app.accountRepository
+        check(stopped() && repo.savedDataReady.value && repo.loadError.value == null)
+        val settings = VpnEnginePreferences(app.secureStore).readSettings()
+        val before = repo.transferSnapshot()
+        val id = before.accounts.single { it.enabled && it.codespaceName == pair.space }.id
+        check(before.profiles.none { it.accountId == id } && id !in before.bindings)
+        val client = ConfigSync(okhttp3.OkHttpClient.Builder()
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code == 200) {
+                    val bytes = response.peekBody(262145L).bytes()
+                    val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
+                        .joinToString("") { "%02x".format(it) }
+                    if (hash != digest) {
+                        response.close()
+                        throw java.io.IOException("Export changed since private verification")
+                    }
+                }
+                response
+            }.build())
+        val controller = runBlocking {
+            ConfigSyncController(repo, this, client, writable = ::stopped).also { it.fetch(id, code) }
+        }
+        val plan = checkNotNull(controller.results.value[id]?.plan) { "Pairing preview unavailable" }
+        check(plan.etag == "\"$digest\"" && plan.additive && plan.added.isNotEmpty())
+        check(plan.added.all {
+            val p = VlessUriParser.parse(it.rawUri).getOrThrow()
+            p.security == "tls" && !p.allowInsecure && CodespaceProfileIdentity.matches(p, pair.space)
+        })
+        check(runBlocking { client.fetch(pair, plan.etag) } == SyncResult.Status.Current)
+        check(stopped() && before.selection == repo.activeSelection.value)
+        repo.applySync(plan, automatic = true)
+        check(repo.reloadSavedData())
+        val after = repo.transferSnapshot()
+        val linked = after.bindings.getValue(id)
+        check(linked.automatic && linked.etag == plan.etag &&
+            linked.managedIds.toSet() == plan.added.map { it.id }.toSet())
+        check(after.profiles == before.profiles + plan.added.mapIndexed { index, row ->
+            row.copy(isDefault = index == 0)
+        })
+        check(after.keys == before.keys && after.worker == before.worker && after.accounts == before.accounts)
+        check(after.bindings.keys == before.bindings.keys + id)
+        check(VpnEnginePreferences(app.secureStore).readSettings() == settings)
+        val expectedSelection = if (before.selection.accountId == id) {
+            before.selection.copy(profileId = plan.added.first().id)
+        } else before.selection
+        check(after.selection == expectedSelection)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("stream", "\nLIVE_PAIR verified=true retained=${before.profiles.size} " +
+                "added=${plan.added.size} managed=${linked.managedIds.size} automatic=true settings_unchanged=true\n")
+        })
+    }
+
     /** For a trusted operator on a debug build. Only the app-private cache receives the key. */
     @Test fun pairActiveAccountAndCheckAutomaticRefresh() {
         val args = InstrumentationRegistry.getArguments()

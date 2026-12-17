@@ -7446,8 +7446,14 @@ config_sync_public_access() {
         _atomic_write "$marker" "$name:8088" || return 1
         printf 'Public sync access on 8088 will be restored after successful workspace starts.\n'
     else
-        [[ "$action" == restore && -f "$marker" && ! -L "$marker" &&
-            "$(<"$marker")" == "$name:8088" ]] || return 1
+        if [[ "$action" == setup ]]; then
+            [[ -t 0 && -t 1 ]] || return 1
+            run_config_sync check-export || return 1
+            run_config_sync enable || return 1
+        else
+            [[ "$action" == restore && -f "$marker" && ! -L "$marker" &&
+                "$(<"$marker")" == "$name:8088" ]] || return 1
+        fi
         run_config_sync status >/dev/null || return 1
         remote_visibility=$(config_sync_visibility) || return 1
         if [[ "$remote_visibility" == absent ]]; then
@@ -7458,13 +7464,33 @@ config_sync_public_access() {
                 </dev/null >/dev/null 2>&1 || true
             remote_visibility=$(config_sync_visibility) || return 1
         fi
-        [[ "$remote_visibility" == public ]] && return 0
-        [[ "$remote_visibility" == private ]] || return 1
-        run_config_sync status >/dev/null || return 1
-        ensure_codespace_port_public_for_port 8088 force || return 1
-        remote_visibility=$(config_sync_visibility) || return 1
-        [[ "$remote_visibility" == public ]]
+        if [[ "$remote_visibility" != public ]]; then
+            [[ "$remote_visibility" == private ]] || return 1
+            run_config_sync status >/dev/null || return 1
+            ensure_codespace_port_public_for_port 8088 force || return 1
+            remote_visibility=$(config_sync_visibility) || return 1
+            [[ "$remote_visibility" == public ]] || return 1
+        fi
+        if [[ "$action" == setup ]]; then
+            run_config_sync status >/dev/null || return 1
+            _atomic_write "$marker" "$name:8088" || return 1
+            run_config_sync pair || return 1
+        fi
     fi
+}
+
+pair_android_sync() {
+    local answer
+    [[ -t 0 && -t 1 ]] || { echo "Use a private interactive terminal."; return 1; }
+    echo "Expose this workspace's read-only config sync on HTTPS port 8088 and restore it after restarts?"
+    echo "Anyone with the pairing QR or code can read the VPN credentials. Use a private terminal."
+    read -r -p "Type PAIR to proceed, or press Enter to cancel: " answer || return 1
+    [[ "$answer" == PAIR ]] || return 0
+    with_file_lock "$DATA_DIR/config-sync.lock" 30 config_sync_public_access setup || {
+        echo "Pairing incomplete. Check the config export, sync status and port 8088 visibility."
+        echo "To revoke access run: bash g2ray.sh --config-sync disable, then make port 8088 private."
+        return 1
+    }
 }
 
 config_sync_forget_public() {
@@ -7790,6 +7816,7 @@ while true; do
     echo -e "  ${RED}19)${NC} Toggle WebSocket Fallback ($(echo -e "$_WS_LABEL"))"
     echo -e "  ${RED}20)${NC} Cloudflare WS Front ($(echo -e "$_WS_FRONT_LABEL"))"
     echo -e "  ${RED}21)${NC} XHTTP Link Mode ($(echo -e "$_XHTTP_MODE_LABEL"))"
+    echo -e "  ${RED}22)${NC} Pair Android config sync"
     echo -e "  ${RED}49)${NC} Toggle Latency Focus Mode ($(echo -e "$_LATENCY_LABEL"))"
     echo ""
     echo -e "  ${WHITE}${B}● ANALYTICS & TOOLS${NC}"
@@ -8016,6 +8043,10 @@ while true; do
             ;;
         20) show_ws_front_manager ;;
         21) show_xhttp_mode_manager ;;
+        22)
+            pair_android_sync || true
+            read -r -p "Press Enter to return..." || exit 0
+            ;;
         49)
             if toggle_latency_focus_mode; then
                 echo -e "\n  ${GREEN}Latency focus mode enabled.${NC}"

@@ -177,7 +177,7 @@ def healthy(args, key):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["enable", "resume", "serve", "pair", "rotate", "disable", "status"])
+    parser.add_argument("action", choices=["enable", "resume", "serve", "pair", "rotate", "disable", "status", "check-export"])
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--name", required=True)
@@ -189,6 +189,13 @@ def main():
         return
     if not NAME.fullmatch(args.name) or not 1024 <= args.port <= 65535:
         parser.error("Invalid workspace name or port.")
+    if args.action in ("pair", "check-export"):
+        try:
+            load_bundle(args.bundle, args.name, args.port)
+        except (OSError, ValueError, RecursionError):
+            sys.exit("Refresh the schema-2 config export first.")
+        if args.action == "check-export":
+            return
     if args.action == "serve":
         with ExportServer(args.port, args.key_file, args.bundle, args.name) as server:
             server.timeout = 2
@@ -219,10 +226,6 @@ def main():
     if args.action == "pair":
         if not sys.stdout.isatty():
             sys.exit("Pairing output requires a private interactive terminal.")
-        try:
-            load_bundle(args.bundle, args.name, args.port)
-        except (OSError, ValueError, RecursionError):
-            sys.exit("Refresh the schema-2 config export first.")
         raw = json.dumps(dict(v=1, codespace=args.name, port=args.port, token=key)).encode()
         uri = "g2ray://pair/" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
         print("Private pairing code. Do not share or publish.\n" + uri, flush=True)

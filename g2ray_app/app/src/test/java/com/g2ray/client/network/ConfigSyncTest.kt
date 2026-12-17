@@ -51,6 +51,45 @@ class ConfigSyncTest {
         assertFalse(pair.toString().contains(token))
     }
 
+    @Test fun firstPairRequiresPreviewThenImportsIntoEmptyInactiveAccountWithoutChangingSelection() {
+        val other = repo.addAccount("Another", "", "other-space")
+        repo.selectAccount(other.id)
+        val selected = repo.activeSelection.value
+        var requests = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            requests++
+            Response.Builder().request(chain.request()).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).header("ETag", etag).body(json().toResponseBody()).build()
+        }.build()
+        try {
+            runBlocking {
+                val controller = ConfigSyncController(repo, this, ConfigSync(client)) { true }
+                controller.fetch(id, pairingCode(token), automatic = true)
+                controller.fetch(other.id, pairingCode(token))
+            }
+            assertEquals(0, requests)
+            val preview = runBlocking {
+                ConfigSyncController(repo, this, ConfigSync(client)) { true }.also { it.fetch(id, pairingCode(token)) }
+            }
+            val plan = requireNotNull(preview.results.value[id]?.plan)
+            assertTrue(plan.additive && plan.previous == null)
+            assertNull(repo.pairing(id))
+            assertTrue(repo.profiles.value.isEmpty())
+            repo.applySync(plan, true)
+            assertEquals(selected, repo.activeSelection.value)
+            assertTrue(repo.reloadSavedData())
+            assertEquals(listOf(repo.profiles.value.single().id), repo.pairing(id)?.managedIds)
+            repo.selectAccount(id)
+            assertEquals(repo.profiles.value.single().id, repo.activeSelection.value.profileId)
+            runBlocking { ConfigSyncController(repo, this, ConfigSync(client)) { true }.refreshActiveIfDue() }
+            assertEquals(2, requests)
+            assertEquals(1, repo.profiles.value.size)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
     @Test fun validatesBothAuthoritiesSchemaDestinationAndWholeDocument() {
         val bad = listOf(json(schema = 3), json(name = "other"), json(uri(sni = "wrong.example")),
             json(uri(header = "other-443.app.github.dev")), json(uri(address = "127.0.0.1")),

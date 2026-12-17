@@ -154,6 +154,17 @@ write_test_vless_config() {
 JSON
 }
 
+write_test_ws_config() {
+    local uuid
+    uuid=$(head -n 1 "$UUID_FILE")
+    write_test_vless_config "$uuid"
+    jq --arg id "${1:-$uuid}" --argjson port "$WS_PORT" '
+        .inbounds += [{"tag":"vless-ws","port":$port,"protocol":"vless",
+            "settings":{"clients":[{"id":$id}]},
+            "streamSettings":{"network":"ws","wsSettings":{"path":"/ws"}}}]
+    ' "$CONFIG_FILE" > "$CONFIG_FILE.tmp" && mv "$CONFIG_FILE.tmp" "$CONFIG_FILE" || fail "WS fixture setup failed"
+}
+
 export CODESPACE_NAME="behavior-space"
 export XRAY_PORT="443"
 export G2RAY_SOURCE_ONLY=1
@@ -3030,6 +3041,7 @@ test_ordered_links_reuse_fallback_ips_for_xhttp_and_ws_exports() {
         GITHUB_USER="tester"
         printf '11111111-2222-3333-4444-555555555555\n' > "$UUID_FILE"
         printf 'enabled\n' > "$WS_FALLBACK_FILE"
+        write_test_ws_config
         local calls_file="$TMP_ROOT/usable-fallback-calls.txt" uuid_calls_file="$TMP_ROOT/active-uuid-calls.txt"
         : > "$calls_file"
         : > "$uuid_calls_file"
@@ -3436,6 +3448,32 @@ test_websocket_fallback_is_advanced_opt_in() {
     pass "WebSocket fallback links are advanced opt-in"
 }
 
+test_websocket_export_requires_matching_installed_inbound() {
+    (
+        reset_runtime_paths
+        WS_PORT=8443
+        G2RAY_WS_PATH=/ws
+        printf '11111111-2222-3333-4444-555555555555\n' > "$UUID_FILE"
+        write_test_vless_config
+        enable_ws_fallback_mode
+        usable_fallback_ips() { printf '20.0.0.5\n'; }
+        effective_export_route_ips() { printf '20.0.0.5\n'; }
+        local missing
+        missing=$(export_input_hash)
+        [[ -z "$(generate_ws_links)" ]] || fail "WS preference exported a missing listener"
+        write_test_ws_config "99999999-2222-3333-4444-555555555555"
+        [[ -z "$(generate_ws_links)" ]] || fail "WS listener accepted the wrong UUID"
+        write_test_ws_config
+        [[ -z "$(WS_PORT=9443 generate_ws_links)" ]] || fail "WS listener accepted the wrong port"
+        [[ -z "$(G2RAY_WS_PATH=/other generate_ws_links)" ]] || fail "WS listener accepted the wrong path"
+        [[ "$(generate_ws_links)" == *'type=ws'* ]] || fail "Matching WS listener did not export"
+        [[ -n "$missing" && "$missing" != "$(export_input_hash)" ]] || fail "WS config change did not invalidate exports"
+        bench_rebind_runtime_paths "$TMP_ROOT/isolated"
+        [[ "$ROUTE_SETTLE_LOG_FILE" == "$TMP_ROOT/isolated/logs/route-settle.log" ]] || fail "Benchmark leaked log path"
+    )
+    pass "WS exports match the installed inbound and benchmark logs stay isolated"
+}
+
 test_websocket_fallback_exports_separate_alpn_variants() {
     reset_runtime_paths
     CODESPACE_NAME="behavior-space"
@@ -3445,7 +3483,7 @@ test_websocket_fallback_exports_separate_alpn_variants() {
     G2RAY_EXPORT_DOMAIN_LINK=0
     WS_MAX_FALLBACK_LINKS=1
     printf '11111111-2222-3333-4444-555555555555\n' > "$UUID_FILE"
-    write_test_vless_config
+    write_test_ws_config
     local original_usable_fallback_ips
     original_usable_fallback_ips="$(declare -f usable_fallback_ips)"
     usable_fallback_ips() { printf '20.0.0.5\n'; }
@@ -3513,7 +3551,7 @@ test_websocket_front_domain_generates_cloudflare_link() {
     WS_PORT_DOMAIN="behavior-space-8443.app.github.dev"
     GITHUB_USER="tester"
     printf '11111111-2222-3333-4444-555555555555\n' > "$UUID_FILE"
-    write_test_vless_config
+    write_test_ws_config
     local original_usable_fallback_ips
     original_usable_fallback_ips="$(declare -f usable_fallback_ips)"
     usable_fallback_ips() { printf '20.0.0.5\n'; }
@@ -5974,6 +6012,7 @@ test_xhttp_mode_cache_preserves_preferences_and_write_failure_fallback
 test_xhttp_mode_cache_does_not_commit_a_concurrent_config_swap
 test_custom_xhttp_extra_json_is_validated
 test_websocket_fallback_is_advanced_opt_in
+test_websocket_export_requires_matching_installed_inbound
 test_websocket_fallback_exports_separate_alpn_variants
 test_websocket_fallback_persists_from_panel_state
 test_websocket_front_domain_generates_cloudflare_link

@@ -5889,6 +5889,19 @@ generate_ip_links_from_list() {
     done <<< "$fallback_ips"
 }
 
+# A saved panel preference can survive a failed config rebuild. Only export
+# routes that match the installed inbound, including its path and credential.
+ws_export_ready() {
+    ws_fallback_enabled && [[ -s "$CONFIG_FILE" && -n "${1:-}" ]] || return 1
+    # Prefix the path so Git Bash does not rewrite /ws to a Windows file path.
+    printf '%s' "$1" | jq -Rse --arg port "$WS_PORT" --arg path "path:$(ws_path_value)" --slurpfile config "$CONFIG_FILE" '
+        . as $uuid | ($config | length) == 1 and any($config[0].inbounds[]?;
+            .tag == "vless-ws" and .protocol == "vless" and (.port | tostring) == $port and
+            .streamSettings.network == "ws" and .streamSettings.wsSettings.path == ($path | ltrimstr("path:")) and
+            any(.settings.clients[]?; .id == $uuid))
+    ' >/dev/null 2>&1
+}
+
 generate_ws_links() {
     generate_ws_links_from_list "$(usable_fallback_ips || true)"
 }
@@ -5898,6 +5911,7 @@ generate_ws_links_from_list() {
     local fallback_ips="${1:-}"
     local uuid="${2:-}" address index=1 printed=false max_links front_links
     [[ -n "$uuid" ]] || uuid=$(active_vless_uuid 2>/dev/null) || return 1
+    ws_export_ready "$uuid" || return 0
     max_links=$(safe_ws_fallback_links)
     front_links=$(generate_ws_front_link_variants "$uuid" 2>/dev/null || true)
     if [[ -n "$front_links" ]]; then
@@ -5997,7 +6011,7 @@ write_config_metadata() {
   "subscription_scope": "local_codespace_only",
   "performance_profile": "$(json_escape "$(effective_performance_profile)")",
   "saved_performance_profile": "$(json_escape "$PERFORMANCE_PROFILE")",
-  "ws_fallback": $(ws_fallback_enabled && printf true || printf false),
+  "ws_fallback": $(ws_fallback_enabled && ws_export_ready "$(active_vless_uuid 2>/dev/null || true)" && printf true || printf false),
   "ws_port": ${ws_port},
   "ws_domain": "$(json_escape "$WS_PORT_DOMAIN")",
   "ws_front_domain": "$(json_escape "$(ws_front_domain_value 2>/dev/null || true)")",
@@ -6159,9 +6173,10 @@ config_export_artifacts_match_current_uuid() {
 }
 
 export_input_hash() {
-    local input selected_routes uuid_fingerprint
+    local input selected_routes uuid uuid_fingerprint
     selected_routes=$(effective_export_route_ips | tr '\n' ',' 2>/dev/null || true)
-    uuid_fingerprint=$(fingerprint_secret "$(active_vless_uuid 2>/dev/null || true)")
+    uuid=$(active_vless_uuid 2>/dev/null || true)
+    uuid_fingerprint=$(fingerprint_secret "$uuid")
     input=$(
         printf 'bundle_schema=2\n'
         printf 'codespace=%s\n' "$CODESPACE_NAME"
@@ -6176,6 +6191,7 @@ export_input_hash() {
         printf 'xhttp_extra=%s\n' "$(fingerprint_secret "$(xhttp_link_extra_json 2>/dev/null || true)")"
         printf 'domain_export=%s\n' "$(domain_link_export_enabled && printf true || printf false)"
         printf 'ws_enabled=%s\n' "$(ws_fallback_enabled && printf true || printf false)"
+        printf 'ws_configured=%s\n' "$(ws_export_ready "$uuid" && printf true || printf false)"
         printf 'ws_front=%s\n' "$(ws_front_domain_value 2>/dev/null || true)"
         printf 'ws_path=%s\n' "$(ws_path_value)"
         printf 'uuid=%s\n' "$uuid_fingerprint"
@@ -7205,6 +7221,7 @@ EOF
 bench_rebind_runtime_paths() {
     BASE_DIR="$1"
     DATA_DIR="$BASE_DIR/data"
+    LOG_DIR="$BASE_DIR/logs"
     CONFIG_FILE="$DATA_DIR/config.json"
     UUID_FILE="$DATA_DIR/uuid.txt"
     BG_TASKS_PID="$DATA_DIR/bg_tasks.pid"
@@ -7260,7 +7277,6 @@ bench_rebind_runtime_paths() {
     ACTIVE_TRAFFIC_STAMP_FILE="$DATA_DIR/active_traffic_last"
     TOTAL_UPTIME_FILE="$DATA_DIR/total_uptime_sec.txt"
     SESSION_START_FILE="$DATA_DIR/session_start.txt"
-    LOG_DIR="$BASE_DIR/logs"
     LOG_FILE="$LOG_DIR/g2ray.log"
     STRUCTURED_LOG_FILE="$LOG_DIR/g2ray-events.jsonl"
     DIAGNOSTIC_LOG_FILE="$LOG_DIR/g2ray-diagnostics.log"

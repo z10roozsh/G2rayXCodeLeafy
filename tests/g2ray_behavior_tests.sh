@@ -742,6 +742,14 @@ test_xhttp_upload_tuning_is_reversible_and_bundle_compatible() {
         WS_FALLBACK_FILE="$TMP_ROOT/test-custom-ws-enabled"
         WS_FALLBACK_DISABLED_FILE="$TMP_ROOT/test-custom-ws-disabled"
         enable_ws_fallback_mode
+        CONFIG_FILE="$TMP_ROOT/custom-ws-config.json"
+        write_test_vless_config "$(head -n 1 "$UUID_FILE")"
+        write_codespace_import_bundle "$link"
+        jq -e 'has("ws_port") | not' "$CODESPACE_BUNDLE_FILE" >/dev/null || fail 'advertised missing WS listener'
+        write_test_ws_config "99999999-2222-3333-4444-555555555555"
+        write_codespace_import_bundle "$link"
+        jq -e 'has("ws_port") | not' "$CODESPACE_BUNDLE_FILE" >/dev/null || fail 'advertised mismatched WS credential'
+        write_test_ws_config
         write_codespace_import_bundle "$link"
         jq -e '.ws_port == 9443' "$CODESPACE_BUNDLE_FILE" >/dev/null || fail 'custom WS port missing'
         jq -e 'has("ws_port") | not' "${CODESPACE_BUNDLE_FILE%.json}.legacy.json" >/dev/null || fail 'legacy WS metadata changed'

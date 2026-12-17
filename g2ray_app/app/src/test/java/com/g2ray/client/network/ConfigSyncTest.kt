@@ -8,9 +8,11 @@ import com.g2ray.client.ui.ConfigSyncController
 import com.g2ray.client.model.AppConnectionState
 import com.g2ray.client.model.RouteState
 import com.g2ray.client.model.TunnelState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -177,6 +179,110 @@ class ConfigSyncTest {
         } finally {
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test fun coldSyncRetriesOnceAfterVerifiedPrimaryWithoutReopeningOrChangingProfiles() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        val profiles = repo.profiles.value
+        val selection = repo.activeSelection.value
+        for (firstCode in listOf(404, 302, 503)) {
+            val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Disabled, ""))
+            var calls = 0
+            val client = OkHttpClient.Builder().followRedirects(false).addInterceptor { chain ->
+                val code = if (++calls == 1 || firstCode == 503) firstCode else 304
+                Response.Builder().request(chain.request()).code(code).message("fixture")
+                    .protocol(Protocol.HTTP_1_1).body("".toResponseBody()).build()
+            }.build()
+            try {
+                var waits = 0
+                val controller = ConfigSyncController(repo, this, ConfigSync(client),
+                    waitForForwarding = { waits++ }) { false }
+                val visit = launch { controller.refreshOnForeground(false, state) }
+                withTimeout(5_000L) { controller.results.first { it[id]?.error == true } }
+                assertEquals(1, calls)
+                assertEquals(0, waits)
+                state.value = state.value.copy(tunnelState = TunnelState.Connected, tunnelVerified = true,
+                    activeAccountId = id, usingStandby = true)
+                yield()
+                assertEquals(0, waits)
+                state.value = state.value.copy(usingStandby = false)
+                withTimeout(5_000L) {
+                    visit.join()
+                    controller.results.first { it[id]?.busy == false }
+                    controller.refreshOnForeground(false, state)
+                }
+                assertEquals(1, waits)
+                assertEquals(2, calls)
+                assertEquals(firstCode == 503, controller.results.value.getValue(id).error)
+                assertEquals(profiles, repo.profiles.value)
+                assertEquals(selection, repo.activeSelection.value)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+
+    @Test fun delayedSyncDoesNotCrossCancellationStandbyOrPairingChanges() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Connected, "",
+            activeAccountId = id, tunnelVerified = true))
+        var calls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            calls++
+            Response.Builder().request(chain.request()).code(404).message("fixture")
+                .protocol(Protocol.HTTP_1_1).body("".toResponseBody()).build()
+        }.build()
+        try {
+            for (event in listOf("cancel", "other", "standby", "unpair")) {
+                val waiting = CompletableDeferred<Unit>()
+                val resume = CompletableDeferred<Unit>()
+                val controller = ConfigSyncController(repo, this, ConfigSync(client),
+                    waitForForwarding = { waiting.complete(Unit); resume.await() }) { false }
+                val before = calls
+                val visit = launch { controller.refreshOnForeground(true, state) }
+                withTimeout(5_000L) { waiting.await() }
+                when (event) {
+                    "cancel" -> visit.cancelAndJoin()
+                    "other" -> state.value = state.value.copy(activeAccountId = "other")
+                    "standby" -> state.value = state.value.copy(usingStandby = true)
+                    "unpair" -> repo.unpair(id)
+                }
+                resume.complete(Unit)
+                withTimeout(5_000L) { visit.join() }
+                state.value = state.value.copy(activeAccountId = id, usingStandby = false)
+                assertEquals(before + 1, calls)
+                assertFalse(controller.results.value.getValue(id).busy)
+            }
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test fun coldSyncDoesNotRetryRejectedLimitedOrInvalidResponses() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Connected, "",
+            activeAccountId = id, tunnelVerified = true))
+        for (code in listOf(401, 403, 429, 503, 200)) {
+            var calls = 0
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                calls++
+                Response.Builder().request(chain.request()).code(code).message("fixture")
+                    .apply { if (code == 503) header("Retry-After", "120") }
+                    .protocol(Protocol.HTTP_1_1).body("invalid".toResponseBody()).build()
+            }.build()
+            try {
+                val controller = ConfigSyncController(repo, this, ConfigSync(client),
+                    waitForForwarding = { fail("Unexpected retry for $code") }) { false }
+                controller.refreshOnForeground(true, state)
+                assertEquals(1, calls)
+                assertTrue(controller.results.value.getValue(id).error)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
         }
     }
 

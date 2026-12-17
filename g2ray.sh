@@ -6090,7 +6090,8 @@ write_codespace_import_bundle() {
         printf '  "codespace_name": "%s",\n' "$(json_escape "$CODESPACE_NAME")"
         printf '  "worker_codespace_id": "%s",\n' "$(json_escape "$worker_codespace_id")"
         if [[ "$legacy" != true ]]; then
-            if ws_fallback_enabled && [[ "$WS_PORT" != 8443 ]]; then
+            if [[ "$WS_PORT" != 8443 ]] && ws_fallback_enabled &&
+                ws_export_ready "$(active_vless_uuid 2>/dev/null || true)"; then
                 printf '  "ws_port": %d,\n' "$((10#$WS_PORT))"
             fi
             printf '  "quota_estimate": %s,\n' "$(quota_snapshot_json || printf 'null')"

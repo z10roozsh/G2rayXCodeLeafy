@@ -14,6 +14,7 @@ internal class CodespaceIdleWakeTimer {
         val dueMs: Long,
         val provisional: Boolean = false,
         var claimed: Boolean = false,
+        var awaitingNewSession: Boolean = false,
         var dueProbeClaimed: Boolean = false,
         var refreshRequested: Boolean = false,
         var lastFailureStatusCheckMs: Long? = null
@@ -92,6 +93,23 @@ internal class CodespaceIdleWakeTimer {
         target == requested && isNear(elapsedMs) && status.confirmsStoppedCodespace(requested.codespaceName)
 
     @Synchronized
+    fun observeAfterWake(requested: IdleWakeTarget, status: GitHubCodespaceResponse, wallMs: Long, elapsedMs: Long) {
+        val current = estimate
+        // The first Available response can still contain the consumed session's
+        // last_used_at. Allow two healthy-tick reads, never another wake on that evidence.
+        if (target == requested && current?.claimed == true && !current.awaitingNewSession &&
+            status.name == requested.codespaceName && status.pending_operation == false &&
+            status.state?.trim()?.lowercase() in setOf("available", "running")
+        ) {
+            current.awaitingNewSession = true
+            current.refreshRequested = true
+            readAttempts = 1
+            retryAtMs = elapsedMs + 30_000L
+        }
+        observe(requested, status, wallMs, elapsedMs)
+    }
+
+    @Synchronized
     fun observe(requested: IdleWakeTarget, status: GitHubCodespaceResponse, wallMs: Long, elapsedMs: Long) {
         if (status.name != requested.codespaceName || status.pending_operation == true ||
             status.state?.trim()?.lowercase() !in setOf("available", "running")
@@ -102,7 +120,8 @@ internal class CodespaceIdleWakeTimer {
         if (target != requested) beginObservation(requested, elapsedMs)
         val previous = estimate
         if (previous != null && lastUsed < previous.lastUsedMs) return
-        if (previous?.provisional == true && lastUsed == previous.lastUsedMs) return
+        if (previous != null && (previous.provisional || previous.awaitingNewSession) &&
+            lastUsed == previous.lastUsedMs) return
         retryAtMs = null
         readAttempts = 0
         if (previous != null && lastUsed == previous.lastUsedMs) {

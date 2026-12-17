@@ -524,6 +524,26 @@ class GitHubCodespacesApiTest {
     }
 
     @Test
+    fun coldWakeWithShutdownReplyAndQueuedTransitionPollsUntilAvailableWithoutReposting() = runTest {
+        val stopped = GitHubCodespaceResponse(name = "demo", state = "Shutdown", pending_operation = false)
+        val api = FakeGitHubApi(
+            getResponses = ArrayDeque(listOf(
+                Response.success(stopped),
+                Response.success(stopped.copy(state = "Queued", pending_operation = true)),
+                Response.success(stopped.copy(state = "Available"))
+            )),
+            startResponses = ArrayDeque(listOf(Response.success(stopped)))
+        )
+        var elapsed = 0L
+        val outcome = GitHubCodespaceCoordinator(api, nowMs = { elapsed }, sleep = { elapsed += it })
+            .ensureAvailable("demo", "token", prioritizeIdleWake = true) as GitHubCodespaceOutcome.Ready
+        assertEquals(false, outcome.alreadyAvailable)
+        assertEquals(3, api.getCalls)
+        assertEquals(1, api.startCalls)
+        assertEquals(GitHubStartProvenance.START_OUTCOME_AMBIGUOUS, outcome.startProvenance)
+    }
+
+    @Test
     fun shutdownCodespaceStartsOnceThenPollsUntilAvailable() = runTest {
         var elapsed = 0L
         val pollDelays = mutableListOf<Long>()

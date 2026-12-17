@@ -191,6 +191,40 @@ class CodespaceIdleWakeTimerTest {
     }
 
     @Test
+    fun staleWakeMetadataOnlyGetsTwoHealthyReadsWithoutRearmingTheConsumedWindow() {
+        val timer = timer()
+        val stale = initialStatus.copy(pending_operation = false)
+        val now = wallMs + 89 * minuteMs
+        assertTrue(timer.beginObservation(target, due))
+        timer.observe(target, stale, now, due)
+        assertTrue(timer.claimIfNear(target, due))
+        timer.observeAfterWake(target, stale, now, due)
+        assertFalse(timer.claimIfNear(target, due))
+        assertFalse(timer.beginObservation(target, due + 29_999))
+        assertTrue(timer.beginObservation(target, due + 30_000))
+        timer.observe(target, stale, now + 30_000, due + 30_000)
+        assertFalse(timer.beginObservation(target, due + 149_999))
+        assertTrue(timer.beginObservation(target, due + 150_000))
+        timer.observeAfterWake(target, stale, now + 150_000, due + 150_000)
+        assertFalse(timer.needsRefresh(due + 89 * minuteMs))
+        assertFalse(timer.claimIfNear(target, due + 150_000))
+    }
+
+    @Test
+    fun freshMetadataAfterWakeRestoresNextDeadlineAndCancelsPendingReads() {
+        val timer = timer()
+        val stale = initialStatus.copy(pending_operation = false)
+        val now = wallMs + 89 * minuteMs
+        assertTrue(timer.claimIfNear(target, due))
+        timer.observeAfterWake(target, stale, now, due)
+        assertTrue(timer.beginObservation(target, due + 30_000))
+        timer.observe(target, stale.copy(last_used_at = "2030-01-01T01:29:00Z"), now + 30_000, due + 30_000)
+        assertFalse(timer.needsRefresh(due + 150_000))
+        assertFalse(timer.claimIfNear(target, due + 30_000))
+        assertTrue(timer.claimIfNear(target, due + 89 * minuteMs))
+    }
+
+    @Test
     fun sameOrOlderEvidenceDoesNotMoveOrRearmAConsumedWindow() {
         val timer = timer()
         timer.observe(target, initialStatus, wallMs + 60 * minuteMs, elapsedMs)

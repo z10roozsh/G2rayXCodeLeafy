@@ -112,7 +112,8 @@ internal class ConfigSync(private val client: OkHttpClient = defaultClient) {
                         val next = response.header("ETag")?.takeIf { it.matches(Regex("\"[a-f0-9]{64}\"")) }
                         SyncResult.Bundle(profiles, next)
                     }
-                    else -> SyncResult.Status.Unavailable
+                    else -> if (response.header("Retry-After") != null) SyncResult.Status.Limited
+                        else SyncResult.Status.Unavailable
                 }
             }
         } catch (e: CancellationException) {

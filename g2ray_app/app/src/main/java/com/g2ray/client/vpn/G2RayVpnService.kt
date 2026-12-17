@@ -3329,7 +3329,7 @@ class G2RayVpnService : VpnService() {
             val target = idleWakeTarget(profile, lifecycleToken, wake)
             synchronized(this) {
                 if (target != null && outcome.githubResponse != null && isTunnelCurrent(lifecycleToken, tun)) {
-                    codespaceIdleWakeTimer.observe(
+                    codespaceIdleWakeTimer.observeAfterWake(
                         target, outcome.githubResponse, System.currentTimeMillis(), SystemClock.elapsedRealtime()
                     )
                 }

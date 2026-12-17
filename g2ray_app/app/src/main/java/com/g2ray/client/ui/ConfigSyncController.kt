@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,7 +28,8 @@ internal data class SyncView(
     val message: String,
     val plan: SyncPlan? = null,
     val busy: Boolean = false,
-    val error: Boolean = false
+    val error: Boolean = false,
+    val retryAfterWake: Boolean = false
 )
 
 internal class ConfigSyncController(
@@ -35,6 +37,7 @@ internal class ConfigSyncController(
     private val scope: CoroutineScope,
     private val client: ConfigSync = ConfigSync(),
     private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
+    private val waitForForwarding: suspend () -> Unit = { delay(15_000L) },
     private val writable: () -> Boolean
 ) {
     private val _results = MutableStateFlow<Map<String, SyncView>>(emptyMap())
@@ -54,16 +57,31 @@ internal class ConfigSyncController(
 
     suspend fun refreshOnForeground(connectRequested: Boolean, state: StateFlow<AppConnectionState>) {
         val id = repository.activeSelection.value.accountId ?: return
-        if (repository.pairing(id)?.automatic != true) return
+        val binding = repository.pairing(id)?.takeIf { it.automatic } ?: return
+        fun stillSelected() = repository.activeSelection.value.accountId == id && repository.pairing(id) === binding
+        fun verifiedPrimary(s: AppConnectionState) =
+            s.tunnelState == TunnelState.Connected && s.tunnelVerified && !s.usingStandby &&
+                (s.activeAccountId == null || s.activeAccountId == id)
         // A tile launch can arrive while the old physical network is still the default.
         // Wait only for this foreground visit, without delaying startup or polling.
         if (connectRequested || state.value.tunnelState !in setOf(
                 TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error
             )
         ) {
-            state.first { it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby }
+            state.first(::verifiedPrimary)
         }
-        if (repository.activeSelection.value.accountId == id) refreshActiveIfDue()
+        if (!stillSelected()) return
+        refreshActiveIfDue()
+        jobs[id]?.join()
+
+        // The VPN port can be ready before the private sync service is forwarded.
+        // Retry only this automatic failure, once, while the same visit is active.
+        val failed = results.value[id]?.takeIf { it.retryAfterWake } ?: return
+        state.first(::verifiedPrimary)
+        waitForForwarding()
+        if (stillSelected() && verifiedPrimary(state.value) && results.value[id] === failed) {
+            fetch(id, automatic = true, afterWake = true)
+        }
     }
 
     fun refreshActiveIfDue() {
@@ -73,7 +91,7 @@ internal class ConfigSyncController(
         fetch(id, automatic = true)
     }
 
-    fun fetch(id: String, code: String? = null, automatic: Boolean = false) {
+    fun fetch(id: String, code: String? = null, automatic: Boolean = false, afterWake: Boolean = false) {
         if (jobs[id]?.isActive == true) return
         results.value[id]?.plan?.let { pending ->
             if (!automatic) show(id, SyncView("${pending.summary}\nApply sync or Cancel before checking again.", pending))
@@ -111,7 +129,10 @@ internal class ConfigSyncController(
                     return@launch
                 }
                 when (result) {
-                    is SyncResult.Status -> show(id, SyncView(result.text, error = result != SyncResult.Status.Current))
+                    is SyncResult.Status -> show(id, SyncView(
+                        result.text, error = result != SyncResult.Status.Current,
+                        retryAfterWake = automatic && !afterWake && result == SyncResult.Status.Unavailable
+                    ))
                     is SyncResult.Bundle -> {
                         val plan = withContext(Dispatchers.Default) { SyncPlan.stage(id, previous, pair, before, result) }
                         if (automatic && plan.additive && writable() &&

@@ -192,6 +192,7 @@ class G2RayVpnService : VpnService() {
     @Volatile
     private var routeRecoveryInProgress = false
     private var activeProfile: G2RayProfile? = null
+    @Volatile
     private var activeAccountId: String? = null
     private var loadedStandbyPair: LoadedStandbyPair? = null
     // A diagnostic may fail over normally, but its temporary route must not become the user's default.
@@ -2225,6 +2226,16 @@ class G2RayVpnService : VpnService() {
     private fun cancelEdgeRefresh() {
         edgeRefreshJob?.cancel()
         edgeRefreshJob = null
+    }
+
+    internal fun hasVerifiedPrimary(accountId: String): Boolean {
+        val token = activeLifecycleToken
+        val tun = vpnInterface ?: return false
+        val state = VpnStateRepository.state.value
+        return desiredConnected && !destroyed && !waitingForUnderlyingNetwork && isTunnelCurrent(token, tun) &&
+            diagnosticLifecycleToken != token && activeAccountId == accountId && activeStandbyName == null &&
+            !standbyHandoffInProgress && !routeRecoveryInProgress && state.tunnelState == TunnelState.Connected &&
+            state.tunnelVerified && !state.usingStandby
     }
 
     private fun scheduleEdgeRefresh(generation: Long) {

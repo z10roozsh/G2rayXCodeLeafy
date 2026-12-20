@@ -38,6 +38,7 @@ internal class ConfigSyncController(
     private val client: ConfigSync = ConfigSync(),
     private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
     private val waitForForwarding: suspend () -> Unit = { delay(15_000L) },
+    private val connectedAppendAllowed: (String) -> Boolean = { false },
     private val writable: () -> Boolean
 ) {
     private val _results = MutableStateFlow<Map<String, SyncView>>(emptyMap())
@@ -116,6 +117,7 @@ internal class ConfigSyncController(
         // opt-in may apply additive changes without a separate confirmation.
         if (automatic && (code != null || previous?.automatic != true)) return
         val before = repository.profiles.value.filter { it.accountId == id }
+        val selection = repository.activeSelection.value
         val etag = if (code == null && before.isNotEmpty()) previous?.etag else null
         show(id, SyncView("Checking configs...", busy = true))
 
@@ -142,6 +144,10 @@ internal class ConfigSyncController(
                         } else if (automatic && plan.additive && plan.added.isEmpty()) {
                             // A changed export order or label needs no approval or active-VPN write.
                             show(id, SyncView(SyncResult.Status.Current.text))
+                        } else if (automatic && plan.additive && connectedAppendAllowed(id) &&
+                            withContext(Dispatchers.IO) { repository.appendConnectedRoutes(plan, selection) }
+                        ) {
+                            show(id, SyncView("Auto-sync: ${plan.summary}"))
                         } else {
                             show(id, SyncView(plan.summary, plan))
                         }

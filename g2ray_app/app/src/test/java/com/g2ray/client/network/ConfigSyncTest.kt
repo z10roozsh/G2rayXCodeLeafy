@@ -475,6 +475,83 @@ class ConfigSyncTest {
         assertEquals("/local", repo.profiles.value.single().path)
     }
 
+    @Test fun verifiedConnectedRefreshOnlyAppendsToSamePairingAndDoesNotTouchManualRows() = runBlocking {
+        val manual = repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/local")).getOrThrow())).single()
+        repo.applySync(plan("/first"), true)
+        val before = repo.profiles.value
+        val selection = repo.activeSelection.value
+        val paired = repo.pairing(id)!!
+        val state = MutableStateFlow(AppConnectionState(RouteState.Ready, TunnelState.Connected, "",
+            activeAccountId = id, tunnelVerified = true))
+        var body = json(uri("/first")).replace("]}", ",\"${uri("/next")}\"]}")
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).body(body.toResponseBody()).build()
+        }.build()
+        try {
+            suspend fun refresh(allowed: Boolean) = ConfigSyncController(repo, this, ConfigSync(client),
+                connectedAppendAllowed = { allowed && it == id }) { false }.also {
+                it.refreshOnForeground(false, state)
+            }.results.value.getValue(id)
+            assertNotNull(refresh(false).plan)
+            assertEquals(before, repo.profiles.value)
+            assertNull(refresh(true).plan)
+            val after = repo.profiles.value
+            assertEquals(before, after.dropLast(1))
+            assertEquals("/next", after.last().path)
+            assertFalse(after.last().isDefault)
+            assertEquals(paired.managedIds + after.last().id, repo.pairing(id)!!.managedIds)
+            assertFalse(manual.id in repo.pairing(id)!!.managedIds)
+            assertEquals(selection, repo.activeSelection.value)
+            body = json(uri("/replacement"))
+            assertNotNull(refresh(true).plan)
+            assertEquals(after, repo.profiles.value)
+            assertEquals(selection, repo.activeSelection.value)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test fun connectedRefreshRejectsChangedSelectionPairingAndStaleRows() {
+        repo.applySync(plan("/a", "/b"), true)
+        val selection = repo.activeSelection.value
+        val pending = plan("/a", "/b", "/c")
+        val before = repo.profiles.value
+        repo.selectProfile(before.last().id)
+        assertFalse(repo.appendConnectedRoutes(pending, selection))
+        val selected = repo.activeSelection.value
+        assertFalse(repo.appendConnectedRoutes(plan("/c"), selected))
+        repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/manual")).getOrThrow()))
+        assertFalse(repo.appendConnectedRoutes(pending, selected))
+        val newer = plan("/a", "/b", "/c")
+        repo.setAutomaticSync(id, false)
+        assertFalse(repo.appendConnectedRoutes(newer, selected))
+        assertFalse(repo.appendConnectedRoutes(plan("/a", "/b", "/c"), selected))
+        assertEquals(3, repo.profiles.value.size)
+        assertEquals(selected, repo.activeSelection.value)
+    }
+
+    @Test fun connectedRefreshNeverAddsDifferentCredentialOrPublishesPartialWrite() {
+        repo.applySync(plan("/a"), true)
+        val before = repo.profiles.value
+        val selection = repo.activeSelection.value
+        val pairing = repo.pairing(id)
+        val changed = VlessUriParser.parse(uri("/b").replace("11111111-", "22222222-")).getOrThrow()
+        val bundle = SyncResult.Bundle(listOf(VlessUriParser.parse(uri("/a")).getOrThrow(), changed), etag)
+        val staged = SyncPlan.stage(id, pairing, pair, before, bundle)
+        assertTrue(staged.additive)
+        assertFalse(repo.appendConnectedRoutes(staged, selection))
+        val valid = plan("/a", "/b")
+        store.shouldFail = true
+        assertTrue(runCatching { repo.appendConnectedRoutes(valid, selection) }.isFailure)
+        store.shouldFail = false
+        assertEquals(before, repo.profiles.value)
+        assertSame(pairing, repo.pairing(id))
+        assertEquals(before, AccountRepository(store).profiles.value)
+        assertEquals(selection, repo.activeSelection.value)
+    }
+
     @Test fun atomicWriteFailureLeavesNoPartialPairOrOrphanedKey() {
         store.shouldFail = true
         assertTrue(runCatching { repo.applySync(plan("/a"), true) }.isFailure)

@@ -739,7 +739,11 @@ class G2RayViewModel internal constructor(
 
     private var currentWakeJob: Job? = null
     private var configurationMutationJob: Job? = null
-    internal val configSync = ConfigSyncController(repository, viewModelScope) {
+    internal val configSync = ConfigSyncController(repository, viewModelScope, connectedAppendAllowed = { id ->
+        !startupBusy() && configurationMutationJob?.isActive != true &&
+            savedDataUnavailableNow() == null && !isReloadingSavedData.value &&
+            SocketProtector.vpnService?.hasVerifiedPrimary(id) == true
+    }) {
         configurationMutationAllowedNow() && configurationMutationJob?.isActive != true && savedDataReady.value
     }
     private val _isSavingSettings = MutableStateFlow(false)
@@ -781,13 +785,14 @@ class G2RayViewModel internal constructor(
         return SelectedCodespaceContext(account, profile)
     }
 
-    private fun configurationMutationAllowedNow(): Boolean {
-        val startupBusy = currentWakeJob?.isActive == true ||
+    private fun startupBusy() =
+        currentWakeJob?.isActive == true ||
             accountSwitchJob?.isActive == true ||
             currentDelayProbeJob?.isActive == true ||
             routeOptimizationJob?.isActive == true
-        return configurationMutationAllowed(VpnStateRepository.state.value.tunnelState, startupBusy)
-    }
+
+    private fun configurationMutationAllowedNow() =
+        configurationMutationAllowed(VpnStateRepository.state.value.tunnelState, startupBusy())
 
     private fun <T> launchConfigurationMutation(
         operation: String,

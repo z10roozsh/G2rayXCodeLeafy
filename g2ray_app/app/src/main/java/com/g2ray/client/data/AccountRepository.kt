@@ -261,6 +261,35 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         commitState(sync = bindings - id)
     }
 
+    // Connected sync is append-only. Unlike applySync, it cannot repair defaults,
+    // select a route, change a credential, or claim a manually imported profile.
+    @Synchronized internal fun appendConnectedRoutes(plan: SyncPlan, expected: ActiveSelection): Boolean {
+        val id = plan.accountId
+        val previous = bindings[id] ?: return false
+        if (!plan.additive || plan.added.isEmpty() || previous !== plan.previous || !previous.automatic ||
+            plan.pair.space != previous.space || plan.pair.port != previous.port || plan.pair.secret != previous.secret ||
+            expected.accountId != id || _activeSelection.value != expected ||
+            _accounts.value.none { it.id == id && it.enabled && it.codespaceName == previous.space }
+        ) return false
+        val current = _profiles.value
+        val local = current.filter { it.accountId == id }
+        if (plan.base != local.associate { it.id to it.rawUri }) return false
+        val selected = local.singleOrNull { it.id == expected.profileId } ?: return false
+        val origin = VlessUriParser.parse(selected.rawUri).getOrNull() ?: return false
+        if (!CodespaceProfileIdentity.matches(origin, previous.space)) return false
+        val ids = current.mapTo(mutableSetOf()) { it.id }
+        for (row in plan.added) {
+            if (row.accountId != id || row.isDefault || !ids.add(row.id)) return false
+            val route = VlessUriParser.parse(row.rawUri).getOrNull() ?: return false
+            if (route.uuid != origin.uuid || !CodespaceProfileIdentity.matches(route, previous.space)) return false
+        }
+        val managed = previous.managedIds + plan.added.map { it.id }
+        if (managed.toSet() != plan.managed.toSet()) return false
+        val next = SyncBinding(previous.space, previous.port, previous.secret, plan.etag, managed, true)
+        commitState(profiles = current + plan.added, sync = bindings + (id to next))
+        return true
+    }
+
     @Synchronized internal fun applySync(plan: SyncPlan, automatic: Boolean) {
         val id = plan.accountId
         val current = _profiles.value

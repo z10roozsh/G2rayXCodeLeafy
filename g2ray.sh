@@ -540,11 +540,11 @@ xhttp_mode_summary() {
     esac
 }
 
-# Packet-up writes one upload POST at a time, and GitHub's edge drains each POST
-# body through a 64 KiB HTTP/2 stream window. With Xray's 1 MB default POSTs a
-# single upload measured ~0.46 MB/s; 60 KB POSTs fit inside that window and
+# Packet-up can begin the next POST once the previous request is written,
+# before its response arrives. The pacing interval is not an in-flight limit.
+# With Xray's 1 MB default POSTs a single upload measured ~0.46 MB/s; 60 KB POSTs
 # measured 1.5-2.8 MB/s on the same path with unchanged latency and download
-# (2026-10 A/B through a Codespace). The xmux block pins the pinned core's own
+# (2026-10 A/B through a Codespace). The xmux block pins the tested core's own
 # defaults (3 connections; client defaults differ across Xray releases and 6
 # connections measured ~450 ms slower to first byte) and adds an HTTP/2 PING
 # health check so a silently dead edge connection is retired within ~35 s

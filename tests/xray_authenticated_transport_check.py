@@ -168,6 +168,37 @@ def running_core(core, config_path, ports, log):
             process.wait(timeout=5)
 
 
+def check_half_closed_reply(socks_port, origin_port):
+    """Only for the isolated pair: use one of its explicitly allowed loopback origins."""
+    host = "127.0.0.1"
+    payload = os.urandom(65536)
+    with socket.socket() as origin, socket.create_connection((host, socks_port), timeout=10) as client:
+        origin.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        origin.settimeout(10)
+        origin.bind((host, origin_port))
+        origin.listen(1)
+        with client.makefile("rb") as reader:
+            client.sendall(b"\x05\x01\x00")
+            if reader.read(2) != b"\x05\x00":
+                raise RuntimeError("Half-close fixture: SOCKS negotiation failed")
+            client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(host) + origin_port.to_bytes(2, "big"))
+            reply = reader.read(10)
+            if len(reply) != 10 or reply[:4] != b"\x05\x00\x00\x01":
+                raise RuntimeError("Half-close fixture: SOCKS IPv4 connection failed")
+            client.sendall(payload)
+            peer, _ = origin.accept()
+            with peer, peer.makefile("rb") as request:
+                peer.settimeout(10)
+                if request.read(len(payload)) != payload:
+                    raise RuntimeError("Half-close fixture: incomplete upload")
+                client.shutdown(socket.SHUT_WR)
+                # Longer than the pinned client's default one-second downlink-only timeout.
+                time.sleep(2.5)
+                peer.sendall(b"complete")
+                if reader.read(8) != b"complete":
+                    raise RuntimeError("Half-close fixture: delayed reply lost after write FIN")
+
+
 def validate(core, bundle_path, retained_probe=None, idle_seconds=70, transports=("xhttp", "ws"), origin_config=None,
              origin_keepalive_idle=None, runtime_log_dir=None, retained_curl=False, origin_disable_fast_open=False,
              loopback_baseline=False, fixture_ca=None, loopback_origin_ports=None):
@@ -183,7 +214,7 @@ def validate(core, bundle_path, retained_probe=None, idle_seconds=70, transports
             root = Path(directory)
             config = {
                 "log": {"loglevel": "debug" if runtime_log_dir is not None else "warning"},
-                "policy": {"levels": {"0": {"connIdle": 900, "bufferSize": 512}}},
+                "policy": {"levels": {"0": {"connIdle": 900, "bufferSize": 512, "downlinkOnly": 10}}},
                 "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
                               "settings": {"udp": False}}],
                 "outbounds": [proxy_outbound]
@@ -234,6 +265,9 @@ def validate(core, bundle_path, retained_probe=None, idle_seconds=70, transports
                         raise RuntimeError(f"{transport} retained HTTP/2 acceptance failed")
                 if retained_curl:
                     check_retained_curl(port)
+                if loopback_baseline and loopback_origin_ports and fixture_ca is not None:
+                    check_half_closed_reply(port, loopback_origin_ports[0])
+                    print(f"PASS: {transport} delayed response after local write FIN", flush=True)
 
 
 def main():

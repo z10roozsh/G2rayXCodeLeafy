@@ -131,6 +131,24 @@ class TrafficSpeedTest {
     }
 
     @Test
+    fun tcpPayloadProgressComesFromTheSameSnapshotAsTheRate() {
+        var calls = 0
+        val sampler = TrafficSpeedSampler(object : TrafficByteSnapshotSource {
+            override fun snapshot(): TrafficBytes? = when (++calls) {
+                1 -> TrafficBytes(100, 200, rxTcpPayloadBytes = 50L)
+                2 -> TrafficBytes(200, 400, rxTcpPayloadBytes = 70L)
+                else -> null
+            }
+        }) { calls * 1000L }
+        assertEquals(50L, sampler.sample().rxTcpPayloadBytes)
+        val speed = sampler.sample()
+        assertEquals(70L, speed.rxTcpPayloadBytes)
+        assertEquals(100L, speed.rxBps)
+        assertEquals(null, sampler.sample().rxTcpPayloadBytes)
+        assertEquals(3, calls)
+    }
+
+    @Test
     fun sample_snapshotSourceReadsRxAndTxAtomicallyOncePerSample() {
         val source = FakeSnapshotTrafficByteSource(rx = 1000, tx = 500)
         var now = 1000L

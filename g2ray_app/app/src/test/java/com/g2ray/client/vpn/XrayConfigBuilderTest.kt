@@ -262,6 +262,8 @@ class XrayConfigBuilderTest {
         val policy = root.getJSONObject("policy").getJSONObject("levels").getJSONObject("0")
         assertEquals(512, policy.getInt("bufferSize"))
         assertEquals(900, policy.getInt("connIdle"))
+        assertEquals(10, policy.getInt("downlinkOnly"))
+        assertFalse(policy.has("uplinkOnly"))
         assertFalse(policy.has("handshake"))
 
         val outbounds = root.getJSONArray("outbounds")
@@ -415,6 +417,8 @@ class XrayConfigBuilderTest {
         val policy = root.getJSONObject("policy").getJSONObject("levels").getJSONObject("0")
         assertEquals(512, policy.getInt("bufferSize"))
         assertEquals(900, policy.getInt("connIdle"))
+        assertEquals(10, policy.getInt("downlinkOnly"))
+        assertFalse(policy.has("uplinkOnly"))
         assertFalse(policy.has("handshake"))
 
         val inbounds = root.getJSONArray("inbounds")

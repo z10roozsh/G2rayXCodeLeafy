@@ -143,7 +143,8 @@ internal data class ActiveStallWindow(
     val lastTxPackets: Long,
     val txBytesAtLastRxProgress: Long,
     val txPacketsAtLastRxProgress: Long,
-    val lastRxProgressAtMs: Long
+    val lastRxProgressAtMs: Long,
+    val firstUnansweredTxAtMs: Long? = null
 )
 
 class G2RayVpnService : VpnService() {
@@ -292,7 +293,6 @@ class G2RayVpnService : VpnService() {
         CodespaceWakeCoordinator(workerCoordinator, githubCoordinator)
     }
     private val codespaceIdleWakeTimer = CodespaceIdleWakeTimer()
-    private var speedSampler: TrafficSpeedSampler? = null
     private var requestedEngineMode = VpnEngineMode.Auto
     private var fastDnsEnabled = false
     private var ipv4Only = false
@@ -347,6 +347,7 @@ class G2RayVpnService : VpnService() {
         // the local buffer drains. Ten seconds still catches a real request
         // stall promptly without probing healthy playback every chunk boundary.
         private const val ACTIVE_STALL_NO_RX_THRESHOLD_MS = 10_000L
+        private const val ACTIVE_UPLOAD_GRACE_LIMIT_MS = 30_000L
         // Confirm an active-stall failure before tearing down the live tunnel,
         // but keep local socket/core failures immediate.
         private const val ACTIVE_STALL_CONFIRM_DELAY_MS = 2_000L
@@ -961,6 +962,50 @@ class G2RayVpnService : VpnService() {
                 timeSinceLastReverifyMs >= ACTIVE_STALL_ROUTE_REVERIFY_COOLDOWN_MS
         }
 
+        internal fun trafficWindow(
+            engine: ActiveVpnEngine,
+            previous: ActiveStallWindow?,
+            speed: TrafficSpeed,
+            nowMs: Long
+        ): ActiveStallWindow? {
+            if (!speed.sampleValid) return null
+            val rx = when (engine) {
+                ActiveVpnEngine.Hev -> speed.rxTcpPayloadBytes ?: return null
+                ActiveVpnEngine.XrayNative -> speed.totalRxBytes
+            }
+            // ACKs are not application responses. Only HEV TCP payload or native
+            // RX progress resets the unanswered window.
+            return if (previous == null) {
+                ActiveStallWindow(rx, speed.totalTxBytes, 0L, speed.txPackets,
+                    speed.totalTxBytes, speed.txPackets, nowMs)
+            } else {
+                advanceActiveStallWindow(previous, rx, speed.totalTxBytes, 0L, speed.txPackets, nowMs)
+            }
+        }
+
+        internal fun shouldProbeTrafficWindow(
+            engine: ActiveVpnEngine,
+            window: ActiveStallWindow,
+            speed: TrafficSpeed,
+            nowMs: Long,
+            timeSinceLastReverifyMs: Long
+        ): Boolean {
+            val started = window.firstUnansweredTxAtMs ?: return false
+            val unansweredMs = (nowMs - started).coerceAtLeast(0L)
+            // HEV may receive only acknowledgements until the POST is complete.
+            // Raw packet activity can briefly defer a probe, never prove health.
+            if (engine == ActiveVpnEngine.Hev && speed.rxBps > 0L &&
+                speed.txBps >= ACTIVE_STALL_MIN_TX_BYTES && unansweredMs < ACTIVE_UPLOAD_GRACE_LIMIT_MS
+            ) return false
+            return shouldProbeSuspectedActiveStall(
+                engine,
+                window.lastTxBytes - window.txBytesAtLastRxProgress,
+                window.lastTxPackets - window.txPacketsAtLastRxProgress,
+                unansweredMs,
+                timeSinceLastReverifyMs
+            )
+        }
+
         internal fun advanceActiveStallWindow(
             current: ActiveStallWindow,
             rxBytes: Long,
@@ -994,7 +1039,10 @@ class G2RayVpnService : VpnService() {
                     lastRxBytes = boundedRx,
                     lastTxBytes = boundedTx,
                     lastRxPackets = boundedRxPackets,
-                    lastTxPackets = boundedTxPackets
+                    lastTxPackets = boundedTxPackets,
+                    // Quiet time before the first request is not a response delay.
+                    firstUnansweredTxAtMs = current.firstUnansweredTxAtMs
+                        ?: nowMs.takeIf { boundedTx > current.lastTxBytes }
                 )
             }
         }
@@ -1692,7 +1740,6 @@ class G2RayVpnService : VpnService() {
         activeProfile = null
         loadedStandbyPair = null
         activeStandbyName = null
-        speedSampler = null
 
         if (publishStopping) {
             publishState(TunnelState.Stopping, "Stopping VPN...")
@@ -1823,189 +1870,55 @@ class G2RayVpnService : VpnService() {
     }
 
     private fun startTrafficUpdates() {
-        if (activeEngine == ActiveVpnEngine.XrayNative) {
-            startNativeTrafficUpdates()
-            return
-        }
-        if (activeEngine != ActiveVpnEngine.Hev || !hevTunnelRunning) return
-        if (trafficJob?.isActive == true) {
-            return
-        }
-        val sampler = TrafficSpeedSampler(HevTunnelByteSource())
-        speedSampler = sampler
+        val engine = activeEngine ?: return
+        if (trafficJob?.isActive == true || (engine == ActiveVpnEngine.Hev && !hevTunnelRunning)) return
+        // Use one snapshot per tick for both the UI and stall detection. Native
+        // UID counters are only hints; they include protected control traffic.
+        val native = engine == ActiveVpnEngine.XrayNative
+        val sampler = TrafficSpeedSampler(if (native) nativeTrafficSource else HevTunnelByteSource())
         trafficJob = scope.launch {
             var notificationTick = 0
             var lastTrafficAtMs = SystemClock.elapsedRealtime()
-            val initialSpeed = sampler.sample()
-            var payloadBytes = HevTunController.statsOrNull()?.downloadTcpPayloadBytes ?: 0L
-            var activeStallWindow = ActiveStallWindow(
-                lastRxBytes = payloadBytes,
-                lastTxBytes = initialSpeed.totalTxBytes,
-                lastRxPackets = 0L,
-                lastTxPackets = initialSpeed.txPackets,
-                txBytesAtLastRxProgress = initialSpeed.totalTxBytes,
-                txPacketsAtLastRxProgress = initialSpeed.txPackets,
-                lastRxProgressAtMs = lastTrafficAtMs
-            )
+            var window = trafficWindow(engine, null, sampler.sample(), lastTrafficAtMs)
             while (isActive && core.state.value == TunnelCoreState.Connected) {
-                delay(1000)
+                delay(1_000L)
+                if (engine != activeEngine) return@launch
                 val speed = sampler.sample()
                 val nowMs = SystemClock.elapsedRealtime()
+                val previous = window
+                window = trafficWindow(engine, previous, speed, nowMs)
                 if (!speed.sampleValid) {
-                    // Native HEV counters can be momentarily unavailable during
-                    // a handoff. Unknown is not zero traffic: rebase detection
-                    // and preserve the last honest UI/notification measurement.
+                    // An unavailable snapshot cannot establish a stall or a zero speed.
                     lastTrafficAtMs = nowMs
-                    activeStallWindow = ActiveStallWindow(
-                        lastRxBytes = payloadBytes,
-                        lastTxBytes = speed.totalTxBytes,
-                        lastRxPackets = 0L,
-                        lastTxPackets = speed.txPackets,
-                        txBytesAtLastRxProgress = speed.totalTxBytes,
-                        txPacketsAtLastRxProgress = speed.txPackets,
-                        lastRxProgressAtMs = nowMs
-                    )
                     continue
                 }
-                val idleDurationMs = (nowMs - lastTrafficAtMs).coerceAtLeast(0L)
                 if (
                     shouldReverifyAfterIdleTraffic(
-                        engine = activeEngine,
-                        idleDurationMs = idleDurationMs,
+                        engine = engine,
+                        idleDurationMs = (nowMs - lastTrafficAtMs).coerceAtLeast(0L),
                         rxBps = speed.rxBps,
                         txBps = speed.txBps,
                         timeSinceLastReverifyMs = timeSinceLastPromptReverify(
-                            RouteReverifyReason.IdleTraffic,
-                            nowMs
+                            RouteReverifyReason.IdleTraffic, nowMs
                         )
                     )
                 ) {
                     requestPromptRouteReverification(RouteReverifyReason.IdleTraffic, nowMs)
                 }
-                payloadBytes = HevTunController.statsOrNull()?.downloadTcpPayloadBytes ?: payloadBytes
-                activeStallWindow = advanceActiveStallWindow(
-                    current = activeStallWindow,
-                    rxBytes = payloadBytes,
-                    txBytes = speed.totalTxBytes,
-                    rxPackets = 0L,
-                    txPackets = speed.txPackets,
-                    nowMs = nowMs
-                )
                 if (
-                    !waitingForUnderlyingNetwork &&
-                    shouldProbeSuspectedActiveStall(
-                        engine = activeEngine,
-                        txBytesSinceLastRx =
-                            (speed.totalTxBytes - activeStallWindow.txBytesAtLastRxProgress)
-                                .coerceAtLeast(0L),
-                        txPacketsSinceLastRx =
-                            (speed.txPackets - activeStallWindow.txPacketsAtLastRxProgress)
-                                .coerceAtLeast(0L),
-                        timeSinceLastRxMs =
-                            (nowMs - activeStallWindow.lastRxProgressAtMs).coerceAtLeast(0L),
-                        timeSinceLastReverifyMs = timeSinceLastPromptReverify(
-                            RouteReverifyReason.ActiveStall,
-                            nowMs
-                        )
-                    )
-                ) {
-                    // Counters only identify suspicion. The existing fresh
-                    // quorum probe decides whether recovery is warranted.
-                    requestPromptRouteReverification(RouteReverifyReason.ActiveStall, nowMs)
-                }
-                if (speed.rxBps > 0L || speed.txBps > 0L) {
-                    lastTrafficAtMs = nowMs
-                }
-                withContext(Dispatchers.Main) {
-                    notificationTick++
-                    if (notificationTick >= 4) {
-                        notificationTick = 0
-                        updateNotification(SpeedFormatter.formatNotification(speed))
-                    }
-                    publishSpeed(speed)
-                }
-            }
-        }
-    }
-
-    /**
-     * Native Xray has no exact TUN counter in the bundled API. This monitor
-     * uses coarse per-UID physical counters only to trigger a fresh quorum
-     * probe after a likely idle resume or transmit-only stall. The probe, not
-     * these counters, decides whether the route is healthy or needs recovery.
-     */
-    private fun startNativeTrafficUpdates() {
-        if (trafficJob?.isActive == true) return
-        val sampler = TrafficSpeedSampler(nativeTrafficSource)
-        speedSampler = sampler
-        trafficJob = scope.launch {
-            var previous = nativeTrafficSource.snapshot()
-            sampler.sample()
-            var lastActivityAtMs = SystemClock.elapsedRealtime()
-            var lastRxProgressAtMs = lastActivityAtMs
-            var txBytesSinceLastRx = 0L
-            var notificationTick = 0
-            while (isActive && core.state.value == TunnelCoreState.Connected) {
-                delay(1_000L)
-                val nowMs = SystemClock.elapsedRealtime()
-                val speed = sampler.sample()
-                val current = nativeTrafficSource.snapshot()
-                if (previous == null || current == null || !speed.sampleValid) {
-                    previous = current
-                    lastActivityAtMs = nowMs
-                    lastRxProgressAtMs = nowMs
-                    continue
-                }
-                val rxDelta = (current.rxBytes - previous.rxBytes).coerceAtLeast(0L)
-                val txDelta = (current.txBytes - previous.txBytes).coerceAtLeast(0L)
-                val hasActivity = rxDelta > 0L || txDelta > 0L
-                if (rxDelta > 0L) {
-                    lastRxProgressAtMs = nowMs
-                    txBytesSinceLastRx = 0L
-                } else {
-                    txBytesSinceLastRx = if (Long.MAX_VALUE - txBytesSinceLastRx < txDelta) {
-                        Long.MAX_VALUE
-                    } else {
-                        txBytesSinceLastRx + txDelta
-                    }
-                }
-                if (
-                    hasActivity &&
-                    shouldReverifyAfterIdleTraffic(
-                        engine = ActiveVpnEngine.XrayNative,
-                        idleDurationMs = (nowMs - lastActivityAtMs).coerceAtLeast(0L),
-                        rxBps = rxDelta,
-                        txBps = txDelta,
-                        timeSinceLastReverifyMs = timeSinceLastPromptReverify(
-                            RouteReverifyReason.IdleTraffic,
-                            nowMs
-                        )
-                    )
-                ) {
-                    requestPromptRouteReverification(RouteReverifyReason.IdleTraffic, nowMs)
-                }
-                if (hasActivity) lastActivityAtMs = nowMs
-                if (
-                    !waitingForUnderlyingNetwork &&
-                    shouldProbeSuspectedActiveStall(
-                        engine = ActiveVpnEngine.XrayNative,
-                        txBytesSinceLastRx = txBytesSinceLastRx,
-                        txPacketsSinceLastRx = 0L,
-                        timeSinceLastRxMs = (nowMs - lastRxProgressAtMs).coerceAtLeast(0L),
-                        timeSinceLastReverifyMs = timeSinceLastPromptReverify(
-                            RouteReverifyReason.ActiveStall,
-                            nowMs
-                        )
+                    window != null && !waitingForUnderlyingNetwork && shouldProbeTrafficWindow(
+                        engine, window, speed, nowMs,
+                        timeSinceLastPromptReverify(RouteReverifyReason.ActiveStall, nowMs)
                     )
                 ) {
                     requestPromptRouteReverification(RouteReverifyReason.ActiveStall, nowMs)
                 }
-                previous = current
+                if (speed.rxBps > 0L || speed.txBps > 0L) lastTrafficAtMs = nowMs
                 withContext(Dispatchers.Main) {
                     notificationTick++
                     if (notificationTick >= 4) {
                         notificationTick = 0
-                        updateNotification(SpeedFormatter.formatNotification(speed, approximate = true))
+                        updateNotification(SpeedFormatter.formatNotification(speed, approximate = native))
                     }
                     publishSpeed(speed)
                 }
@@ -2198,7 +2111,6 @@ class G2RayVpnService : VpnService() {
             }
             return false
         }
-        speedSampler = null
         failedHandoffGeneration = null
         reconnectRetryJob?.cancel()
         reconnectRetryJob = null
@@ -2279,7 +2191,6 @@ class G2RayVpnService : VpnService() {
         cancelEdgeRefresh()
         trafficJob?.cancel()
         trafficJob = null
-        speedSampler = null
         publishState(TunnelState.Starting, message, tunnelVerified = false)
         updateNotification(message)
     }

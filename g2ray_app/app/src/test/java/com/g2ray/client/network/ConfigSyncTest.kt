@@ -411,7 +411,7 @@ class ConfigSyncTest {
 
     @Test fun syncHonorsShortAndLongServerRetryHintsWithoutPolling() = runBlocking {
         repo.applySync(plan("/old"), true)
-        for ((code, seconds) in listOf(429 to 60, 503 to 120, 429 to 1800)) {
+        for ((code, seconds) in listOf(429 to 60, 503 to 120, 429 to 1800, 502 to 90, 504 to 1800)) {
             var now = 10L
             var calls = 0
             val client = OkHttpClient.Builder().addInterceptor { chain ->

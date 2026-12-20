@@ -15,7 +15,8 @@ data class TrafficSpeed(
     val totalTxBytes: Long = 0,
     val rxPackets: Long = 0,
     val txPackets: Long = 0,
-    val sampleValid: Boolean = true
+    val sampleValid: Boolean = true,
+    val rxTcpPayloadBytes: Long? = null
 ) {
     val hasTraffic: Boolean
         get() = sampleValid && (rxBps > 0 || txBps > 0 || totalRxBytes > 0 || totalTxBytes > 0)
@@ -109,7 +110,8 @@ class TrafficSpeedSampler(
                 totalRxBytes = sessionRx,
                 totalTxBytes = sessionTx,
                 rxPackets = lastRxPackets,
-                txPackets = lastTxPackets
+                txPackets = lastTxPackets,
+                rxTcpPayloadBytes = counters.rxTcpPayloadBytes
             )
         }
 
@@ -123,7 +125,8 @@ class TrafficSpeedSampler(
             totalRxBytes = sessionRx,
             totalTxBytes = sessionTx,
             rxPackets = lastRxPackets,
-            txPackets = lastTxPackets
+            txPackets = lastTxPackets,
+            rxTcpPayloadBytes = counters.rxTcpPayloadBytes
         )
     }
 

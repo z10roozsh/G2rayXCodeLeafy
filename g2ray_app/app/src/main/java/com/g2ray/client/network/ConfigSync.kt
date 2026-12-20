@@ -100,7 +100,7 @@ internal class ConfigSync(private val client: OkHttpClient = defaultClient) {
                 when (response.code) {
                     304 -> if (etag != null) SyncResult.Status.Current else SyncResult.Status.Invalid
                     401, 403 -> SyncResult.Status.Unauthorized
-                    429, 503 -> {
+                    429, in 500..599 -> {
                         val hint = response.header("Retry-After")
                         val delay = retryAfterDelayMs(hint, System.currentTimeMillis())
                         when {

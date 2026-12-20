@@ -358,6 +358,9 @@ object XrayConfigBuilder {
                     // five-minute client default first.
                     put("bufferSize", CLIENT_BUFFER_SIZE_KIB)
                     put("connIdle", 900)
+                    // After a local write FIN, allow the origin to finish processing
+                    // the request. Xray's one-second default can truncate the reply.
+                    put("downlinkOnly", 10)
                 })
             })
         }

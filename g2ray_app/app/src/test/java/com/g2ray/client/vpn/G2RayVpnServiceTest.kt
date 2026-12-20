@@ -1235,6 +1235,63 @@ class G2RayVpnServiceTest {
     }
 
     @Test
+    fun idleTimeBeforeSendingDoesNotTriggerAnImmediateStallProbeOnEitherEngine() {
+        for (engine in listOf(ActiveVpnEngine.Hev, ActiveVpnEngine.XrayNative)) {
+            val baseline = TrafficSpeed(rxTcpPayloadBytes = 0L)
+            val initial = G2RayVpnService.trafficWindow(engine, null, baseline, 1_000L)
+            val sent = baseline.copy(totalTxBytes = 65_536L, txBps = 65_536L)
+            val window = requireNotNull(G2RayVpnService.trafficWindow(engine, initial, sent, 50_000L))
+            fun probe(at: Long) = G2RayVpnService.shouldProbeTrafficWindow(engine, window, sent, at, 60_000L)
+            assertFalse(probe(50_000L))
+            assertFalse(probe(59_999L))
+            assertTrue(probe(60_000L))
+            val reply = sent.copy(totalRxBytes = 120L, rxTcpPayloadBytes = 20L)
+            val reset = requireNotNull(G2RayVpnService.trafficWindow(engine, window, reply, 61_000L))
+            assertEquals(null, reset.firstUnansweredTxAtMs)
+            assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, reset, reply, 95_000L, 60_000L))
+        }
+    }
+
+    @Test
+    fun hevAckTrafficOnlyDefersBusyUploadsAndNeverProvesRouteHealth() {
+        val engine = ActiveVpnEngine.Hev
+        val initial = TrafficSpeed(rxTcpPayloadBytes = 0L)
+        var window = G2RayVpnService.trafficWindow(engine, null, initial, 0L)
+        for (tick in 1L..31L) {
+            val upload = initial.copy(
+                rxBps = 120L, txBps = 65_536L, totalTxBytes = tick * 65_536L,
+                totalRxBytes = tick * 120L, rxPackets = tick * 2L, txPackets = tick * 45L
+            )
+            val now = tick * 1_000L
+            val current = requireNotNull(G2RayVpnService.trafficWindow(engine, window, upload, now))
+            window = current
+            assertEquals(tick == 31L,
+                G2RayVpnService.shouldProbeTrafficWindow(engine, current, upload, now, 60_000L))
+            if (tick == 11L) {
+                for (quiet in listOf(upload.copy(rxBps = 0L), upload.copy(txBps = 0L))) {
+                    assertTrue(G2RayVpnService.shouldProbeTrafficWindow(engine, current, quiet, now, 60_000L))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun unavailableSamplesAndCounterResetsDiscardPreHandoffStallEvidence() {
+        for (engine in listOf(ActiveVpnEngine.Hev, ActiveVpnEngine.XrayNative)) {
+            val initial = TrafficSpeed(rxTcpPayloadBytes = 0L)
+            val start = G2RayVpnService.trafficWindow(engine, null, initial, 0L)
+            val sent = initial.copy(totalTxBytes = 131_072L)
+            val busy = requireNotNull(G2RayVpnService.trafficWindow(engine, start, sent, 1_000L))
+            val gap = G2RayVpnService.trafficWindow(engine, busy, sent.copy(sampleValid = false), 5_000L)
+            assertEquals(null, gap)
+            val recovered = requireNotNull(G2RayVpnService.trafficWindow(engine, gap, sent, 10_000L))
+            assertFalse(G2RayVpnService.shouldProbeTrafficWindow(engine, recovered, sent, 60_000L, 60_000L))
+            val restarted = requireNotNull(G2RayVpnService.trafficWindow(engine, busy, initial, 12_000L))
+            assertEquals(null, restarted.firstUnansweredTxAtMs)
+        }
+    }
+
+    @Test
     fun activeStallWindowResetsOnResponsesAndCounterRestarts() {
         val initial = ActiveStallWindow(
             lastRxBytes = 100L,

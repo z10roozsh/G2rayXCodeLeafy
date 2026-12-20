@@ -1,12 +1,19 @@
 package com.g2ray.client.vpn
 
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.VpnService
 import android.os.Bundle
+import android.os.SystemClock
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.g2ray.client.G2RayApplication
+import com.g2ray.client.MainActivity
+import com.g2ray.client.data.AccountRepository
 import com.g2ray.client.model.TunnelState
 import com.g2ray.client.model.VpnStateRepository
 import com.g2ray.client.network.ConfigSync
@@ -16,17 +23,121 @@ import com.g2ray.client.network.SyncResult
 import com.g2ray.client.parser.CodespaceProfileIdentity
 import com.g2ray.client.parser.VlessUriParser
 import com.g2ray.client.ui.ConfigSyncController
+import com.g2ray.client.ui.G2RayViewModel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 
 /** Operator-only additive sync. A raw export never belongs in arguments, logs or shared storage. */
 @RunWith(AndroidJUnit4::class)
 class CodespaceImportDeviceTest {
+    private fun reportSync(message: String) {
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("stream", "\nLIVE_SYNC $message\n")
+        })
+    }
+
+    // The operator supplies only a DNS-verified public edge, never a VLESS link.
+    @Test fun probeNewPairedEdgeWithoutWriting() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("probeNewPairedEdge") == "true")
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = app.accountRepository
+        val before = repo.transferSnapshot()
+        val id = requireNotNull(before.selection.accountId)
+        val pair = before.bindings.getValue(id)
+        check(pair.automatic && pair.space == args.getString("expectedCodespace"))
+        val edge = requireNotNull(args.getString("expectedNewEdge"))
+        check(before.profiles.none { it.accountId == id && it.address == edge })
+        val source = before.profiles.single { it.id == before.selection.profileId }
+        val profile = VlessUriParser.parse(source.rawUri).getOrThrow()
+        check(source.accountId == id && CodespaceProfileIdentity.matches(profile, pair.space))
+        val candidate = VlessUriParser.withEndpointAddress(profile, edge).getOrThrow()
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        check(SocketProtector.vpnService == null &&
+            cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false)
+        val result = XrayCoreManager().measureDelaySummary(
+            candidate, app.filesDir.absolutePath, testUrls = SocksRunningRouteProbe.HEALTH_URLS,
+            dpiCompatibilityEnabled = before.settings.dpiCompatibilityEnabled
+        )
+        reportSync("probe=${result.successfulSamples}/${result.totalSamples} median_ms=${result.medianMs}")
+        check(result.success && result.successfulSamples >= 2 && !ReflectionXrayBridge().getState())
+        val after = repo.transferSnapshot()
+        check(before.profiles == after.profiles && before.selection == after.selection && before.settings == after.settings)
+    }
+
+    // This must enter via MainActivity, not applySync or an injected controller.
+    @Test fun tileWakeAutomaticallyAppendsPairedEdge() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("liveConnectedAppend") == "true")
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = app.accountRepository
+        val before = repo.transferSnapshot()
+        val id = requireNotNull(before.selection.accountId)
+        val pair = before.bindings.getValue(id)
+        check(pair.automatic && pair.space == args.getString("expectedCodespace"))
+        val edge = requireNotNull(args.getString("expectedNewEdge"))
+        check(VlessUriParser.isUsablePublicIpv4(edge) && before.profiles.none { it.accountId == id && it.address == edge })
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        check(VpnService.prepare(app) == null && SocketProtector.vpnService == null &&
+            cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false)
+        val settings = VpnEnginePreferences(app.secureStore).readSettings()
+        val intent = Intent(app, MainActivity::class.java).apply {
+            action = VpnTileService.ACTION_CONNECT_FROM_TILE
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val started = SystemClock.elapsedRealtime()
+        fun elapsed() = SystemClock.elapsedRealtime() - started
+        reportSync("launch=true")
+        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+            lateinit var controller: ConfigSyncController
+            scenario.onActivity { controller = ViewModelProvider(it)[G2RayViewModel::class.java].configSync }
+            withTimeout(120_000L) {
+                VpnStateRepository.state.first {
+                    it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby
+                }
+            }
+            reportSync("verified_ms=${elapsed()}")
+            val vpn = requireNotNull(cm.activeNetwork)
+            check(cm.getNetworkCapabilities(vpn)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+            val request = vpn.openConnection(URL("https://www.gstatic.com/generate_204")) as HttpURLConnection
+            try {
+                request.connectTimeout = 8_000
+                request.readTimeout = 8_000
+                request.instanceFollowRedirects = false
+                request.useCaches = false
+                check(request.responseCode == 204 && request.inputStream.use { it.read() } == -1)
+                reportSync("https_204_ms=${elapsed()}")
+            } finally {
+                request.disconnect()
+            }
+            val result = withTimeout(65_000L) {
+                controller.results.first { it[id]?.let { view -> !view.busy && !view.retryAfterWake } == true }
+            }.getValue(id)
+            check(!result.error && result.plan == null && result.message.startsWith("Auto-sync:"))
+            check(cm.activeNetwork == vpn && SocketProtector.vpnService?.hasVerifiedPrimary(id) == true)
+            val after = AccountRepository(app.secureStore).transferSnapshot()
+            val added = after.profiles.drop(before.profiles.size)
+            check(added.isNotEmpty() && added.any { it.address == edge })
+            check(added.all { it.accountId == id && !it.isDefault })
+            check(after.profiles.take(before.profiles.size) == before.profiles)
+            check(before.selection == after.selection && settings == VpnEnginePreferences(app.secureStore).readSettings())
+            val saved = after.bindings.getValue(id)
+            check(saved.automatic && saved.space == pair.space && saved.secret == pair.secret && saved.port == pair.port)
+            check(saved.managedIds == pair.managedIds + added.map { it.id })
+            reportSync("append_observed_ms=${elapsed()} added=${added.size} preserved=${before.profiles.size} selection_and_routing_unchanged=true")
+            check(ConfigSync().fetch(saved.pair(), requireNotNull(saved.etag)) == SyncResult.Status.Current)
+        }
+    }
+
     /** No saved UUID exists on first pairing. Pin the complete export from an independent SSH read. */
     @Test fun pairEmptyAccountFromVerifiedExport() {
         val args = InstrumentationRegistry.getArguments()

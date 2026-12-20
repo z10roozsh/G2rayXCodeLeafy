@@ -142,7 +142,9 @@ internal class ConfigSyncController(
                             withContext(Dispatchers.IO) { repository.applySync(plan, true) }
                             show(id, SyncView("Auto-sync: ${plan.summary}"))
                         } else if (automatic && plan.additive && plan.added.isEmpty()) {
-                            // A changed export order or label needs no approval or active-VPN write.
+                            if (plan.etag != null && plan.etag != previous?.etag && connectedAppendAllowed(id)) {
+                                withContext(Dispatchers.IO) { repository.rememberUnchangedExport(plan, selection) }
+                            }
                             show(id, SyncView(SyncResult.Status.Current.text))
                         } else if (automatic && plan.additive && connectedAppendAllowed(id) &&
                             withContext(Dispatchers.IO) { repository.appendConnectedRoutes(plan, selection) }

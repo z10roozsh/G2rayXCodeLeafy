@@ -195,6 +195,65 @@ class ConfigSyncTest {
         }
     }
 
+    @Test fun verifiedLabelOnlyRefreshPersistsValidatorWithoutRewritingProfiles() = runBlocking {
+        repo.applySync(plan("/first"), true)
+        val before = repo.transferSnapshot()
+        val fresh = "\"" + "c".repeat(64) + "\""
+        val sent = mutableListOf<String?>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            sent += request.header("If-None-Match")
+            val cached = request.header("If-None-Match") == fresh
+            val body = if (cached) "" else json(uri("/first").replace("#test", "#new-ip7"))
+            Response.Builder().request(request).code(if (cached) 304 else 200).message("OK")
+                .header("ETag", fresh).protocol(Protocol.HTTP_1_1).body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val state = MutableStateFlow(AppConnectionState(RouteState.Ready, TunnelState.Connected, "",
+                activeAccountId = id, tunnelVerified = true))
+            repeat(2) { visit ->
+                val current = if (visit == 0) repo else AccountRepository(store)
+                val controller = ConfigSyncController(current, this, ConfigSync(client),
+                    connectedAppendAllowed = { it == id }) { false }
+                controller.refreshOnForeground(true, state)
+                assertEquals(SyncResult.Status.Current.text, controller.results.value.getValue(id).message)
+                assertEquals(before.profiles, current.transferSnapshot().profiles)
+                assertEquals(before.selection, current.activeSelection.value)
+                assertEquals(before.bindings.getValue(id).managedIds, current.pairing(id)!!.managedIds)
+            }
+            assertEquals(listOf(etag, fresh), sent)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    @Test fun unchangedValidatorNeverHidesAnAdditionOrSurvivesRejectedWriteOrStaleSnapshot() {
+        repo.applySync(plan("/first"), true)
+        val before = repo.pairing(id)!!
+        val selection = repo.activeSelection.value
+        val next = "\"" + "c".repeat(64) + "\""
+        fun stage(vararg paths: String) = SyncPlan.stage(id, before, pair, repo.profiles.value,
+            SyncResult.Bundle(paths.map { VlessUriParser.parse(uri(it)).getOrThrow() }, next))
+        val same = stage("/first")
+        repo.rememberUnchangedExport(stage("/first", "/added"), selection)
+        repo.rememberUnchangedExport(stage("/other"), selection)
+        assertSame(before, repo.pairing(id))
+        store.shouldFail = true
+        assertTrue(runCatching { repo.rememberUnchangedExport(same, selection) }.isFailure)
+        store.shouldFail = false
+        assertSame(before, repo.pairing(id))
+        assertEquals(etag, AccountRepository(store).pairing(id)!!.etag)
+        repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/manual")).getOrThrow()))
+        repo.rememberUnchangedExport(same, selection)
+        assertSame(before, repo.pairing(id))
+        val current = stage("/first")
+        repo.setAutomaticSync(id, false)
+        repo.rememberUnchangedExport(current, selection)
+        assertFalse(repo.pairing(id)!!.automatic)
+        assertEquals(etag, repo.pairing(id)!!.etag)
+    }
+
     @Test fun tileSyncWaitsForVerifiedPrimaryAndDoesNotOutliveTheVisit() = runBlocking {
         repo.applySync(plan("/old"), true)
         val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Disabled, ""))

@@ -261,20 +261,40 @@ class AccountRepository(private val store: SecureKeyValueStore) {
         commitState(sync = bindings - id)
     }
 
-    // Connected sync is append-only. Unlike applySync, it cannot repair defaults,
-    // select a route, change a credential, or claim a manually imported profile.
-    @Synchronized internal fun appendConnectedRoutes(plan: SyncPlan, expected: ActiveSelection): Boolean {
+    // Called only under the repository lock. Reject results based on a stale pairing or selection.
+    private fun connectedBinding(plan: SyncPlan, expected: ActiveSelection): SyncBinding? {
         val id = plan.accountId
-        val previous = bindings[id] ?: return false
-        if (!plan.additive || plan.added.isEmpty() || previous !== plan.previous || !previous.automatic ||
+        val previous = bindings[id] ?: return null
+        if (writesBlockedByLoadError || !plan.additive || previous !== plan.previous || !previous.automatic ||
             plan.pair.space != previous.space || plan.pair.port != previous.port || plan.pair.secret != previous.secret ||
             expected.accountId != id || _activeSelection.value != expected ||
             _accounts.value.none { it.id == id && it.enabled && it.codespaceName == previous.space }
-        ) return false
+        ) return null
+        val local = _profiles.value.filter { it.accountId == id }
+        return previous.takeIf { plan.base == local.associate { it.id to it.rawUri } }
+    }
+
+    // Reordering an export changes its ETag, not the user's saved routes. Only persist
+    // the validator; the full setup can be much larger than the pairing metadata.
+    @Synchronized internal fun rememberUnchangedExport(plan: SyncPlan, expected: ActiveSelection) {
+        val tag = plan.etag ?: return
+        if (plan.added.isNotEmpty()) return
+        val previous = connectedBinding(plan, expected) ?: return
+        if (tag == previous.etag || previous.managedIds.toSet() != plan.managed.toSet()) return
+        val next = bindings + (plan.accountId to SyncBinding(previous.space, previous.port, previous.secret,
+            tag, previous.managedIds, previous.automatic))
+        store.putString("config_sync_json", syncAdapter.toJson(next))
+        bindings = next
+    }
+
+    // Connected sync is append-only. Unlike applySync, it cannot repair defaults,
+    // select a route, change a credential, or claim a manually imported profile.
+    @Synchronized internal fun appendConnectedRoutes(plan: SyncPlan, expected: ActiveSelection): Boolean {
+        if (plan.added.isEmpty()) return false
+        val id = plan.accountId
+        val previous = connectedBinding(plan, expected) ?: return false
         val current = _profiles.value
-        val local = current.filter { it.accountId == id }
-        if (plan.base != local.associate { it.id to it.rawUri }) return false
-        val selected = local.singleOrNull { it.id == expected.profileId } ?: return false
+        val selected = current.singleOrNull { it.accountId == id && it.id == expected.profileId } ?: return false
         val origin = VlessUriParser.parse(selected.rawUri).getOrNull() ?: return false
         if (!CodespaceProfileIdentity.matches(origin, previous.space)) return false
         val ids = current.mapTo(mutableSetOf()) { it.id }

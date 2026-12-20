@@ -6,8 +6,9 @@ import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Bundle
 import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -35,6 +36,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Operator-only additive sync. A raw export never belongs in arguments, logs or shared storage. */
 @RunWith(AndroidJUnit4::class)
@@ -97,9 +100,19 @@ class CodespaceImportDeviceTest {
         val started = SystemClock.elapsedRealtime()
         fun elapsed() = SystemClock.elapsedRealtime() - started
         reportSync("launch=true")
-        ActivityScenario.launch<MainActivity>(intent).use { scenario ->
+        // MainActivity consumes the tile action by changing it to ACTION_MAIN.
+        // ActivityScenario matches the original action and misses subsequent lifecycle events.
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val activity = instrumentation.startActivitySync(intent) as MainActivity
+        val destroyed = CountDownLatch(1)
+        try {
             lateinit var controller: ConfigSyncController
-            scenario.onActivity { controller = ViewModelProvider(it)[G2RayViewModel::class.java].configSync }
+            instrumentation.runOnMainSync {
+                activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_DESTROY) destroyed.countDown()
+                })
+                controller = ViewModelProvider(activity)[G2RayViewModel::class.java].configSync
+            }
             withTimeout(120_000L) {
                 VpnStateRepository.state.first {
                     it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby
@@ -135,6 +148,9 @@ class CodespaceImportDeviceTest {
             check(saved.managedIds == pair.managedIds + added.map { it.id })
             reportSync("append_observed_ms=${elapsed()} added=${added.size} preserved=${before.profiles.size} selection_and_routing_unchanged=true")
             check(ConfigSync().fetch(saved.pair(), requireNotNull(saved.etag)) == SyncResult.Status.Current)
+        } finally {
+            instrumentation.runOnMainSync { activity.finish() }
+            check(destroyed.await(10, TimeUnit.SECONDS)) { "Tile activity did not finish" }
         }
     }
 

@@ -139,6 +139,9 @@ internal class ConfigSyncController(
                             repository.activeSelection.value.accountId == id) {
                             withContext(Dispatchers.IO) { repository.applySync(plan, true) }
                             show(id, SyncView("Auto-sync: ${plan.summary}"))
+                        } else if (automatic && plan.additive && plan.added.isEmpty()) {
+                            // A changed export order or label needs no approval or active-VPN write.
+                            show(id, SyncView(SyncResult.Status.Current.text))
                         } else {
                             show(id, SyncView(plan.summary, plan))
                         }

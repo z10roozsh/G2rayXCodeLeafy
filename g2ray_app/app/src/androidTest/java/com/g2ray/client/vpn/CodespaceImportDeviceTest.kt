@@ -158,6 +158,38 @@ class CodespaceImportDeviceTest {
         })
     }
 
+    @Test fun verifyPairedExportWithoutWriting() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Explicit paired export check required", args.getString("verifyPaired") == "true")
+        val space = requireNotNull(args.getString("expectedCodespace"))
+        val app = ApplicationProvider.getApplicationContext<G2RayApplication>()
+        val repo = app.accountRepository
+        check(repo.savedDataReady.value && repo.loadError.value == null)
+        val prefs = VpnEnginePreferences(app.secureStore)
+        val settings = prefs.readSettings()
+        val selection = repo.activeSelection.value
+        val account = repo.accounts.value.single { it.enabled && it.codespaceName == space && it.id == selection.accountId }
+        val pairing = checkNotNull(repo.pairing(account.id))
+        check(pairing.space == space && pairing.automatic)
+        val before = repo.profiles.value
+        val saved = before.filter { it.accountId == account.id }
+        val client = ConfigSync()
+        val export = client.fetch(pairing.pair(), null)
+        check(export is SyncResult.Bundle && export.etag != null)
+        check(client.fetch(pairing.pair(), export.etag) == SyncResult.Status.Current)
+        val plan = SyncPlan.stage(account.id, pairing, pairing.pair(), saved, export)
+        val exact = saved.mapTo(mutableSetOf()) { it.rawUri.trim() }
+        val renamed = export.profiles.count { p ->
+            p.rawUri !in exact && saved.any { it.rawUri.trim().substringBefore('#') == p.rawUri.substringBefore('#') }
+        }
+        check(repo.profiles.value == before && repo.activeSelection.value == selection &&
+            repo.pairing(account.id) === pairing && prefs.readSettings() == settings)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putString("stream", "\nLIVE_SYNC saved=${saved.size} exported=${export.profiles.size} " +
+                "label_only=$renamed ${plan.summary} conditional_read=true settings_unchanged=true\n")
+        })
+    }
+
     @Test fun importPairedAlternativesWithoutRetiringProfiles() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Explicit additive import required", args.getString("importPaired") == "true")

@@ -135,6 +135,66 @@ class ConfigSyncTest {
         assertEquals(current.single().id, next.managed.single())
     }
 
+    @Test fun renumberedEdgesKeepSelectionMeasurementsAndManualOwnership() {
+        val manual = repo.importProfiles(id, listOf(VlessUriParser.parse(uri("/manual")).getOrThrow())).single()
+        repo.applySync(plan("/one", "/two"), true)
+        val before = repo.profiles.value
+        val owned = repo.pairing(id)!!.managedIds
+        repo.selectProfile(before.last().id)
+        val selection = repo.activeSelection.value
+        fun edge(path: String, rank: Int) =
+            VlessUriParser.parse(uri(path).substringBefore('#') + "#new-ip$rank").getOrThrow()
+        val profiles = listOf(edge("/two", 1), edge("/one", 2), edge("/manual", 3), edge("/one", 4))
+        val next = SyncPlan.stage(id, repo.pairing(id), pair, before, SyncResult.Bundle(profiles, etag))
+        assertTrue(next.additive)
+        assertEquals(3, next.unchanged)
+        assertTrue(next.added.isEmpty())
+        assertFalse(manual.id in next.managed)
+        repo.applySync(next, true)
+        assertEquals(before, repo.profiles.value)
+        assertEquals(selection, repo.activeSelection.value)
+        assertEquals(owned, repo.pairing(id)!!.managedIds)
+    }
+
+    @Test fun ignoringLabelsNeverHidesChangedCredentialsPathsOrTransportOptions() {
+        repo.applySync(plan("/old"), true)
+        for (changed in listOf(
+            uri("/old").replace("11111111-", "22222222-"),
+            uri("/old%23other"),
+            uri("/old").replace("mode=packet-up", "mode=auto")
+        )) {
+            val profile = VlessUriParser.parse(changed).getOrThrow()
+            val staged = SyncPlan.stage(id, repo.pairing(id), pair, repo.profiles.value,
+                SyncResult.Bundle(listOf(profile), etag))
+            assertFalse(staged.additive)
+            assertEquals(0, staged.unchanged)
+            assertEquals(1, staged.replacements.size)
+        }
+    }
+
+    @Test fun labelOnlyChangesDoNotBlockFutureForegroundChecksWhileConnected() = runBlocking {
+        repo.applySync(plan("/first"), true)
+        val binding = repo.pairing(id)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val body = json(uri("/first").replace("#test", "#new-ip7"))
+            Response.Builder().request(chain.request()).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Connected, "",
+                activeAccountId = id, tunnelVerified = true))
+            val controller = ConfigSyncController(repo, this, ConfigSync(client)) { false }
+            controller.refreshOnForeground(true, state)
+            val result = controller.results.value.getValue(id)
+            assertEquals(SyncResult.Status.Current.text, result.message)
+            assertNull(result.plan)
+            assertSame(binding, repo.pairing(id))
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
     @Test fun tileSyncWaitsForVerifiedPrimaryAndDoesNotOutliveTheVisit() = runBlocking {
         repo.applySync(plan("/old"), true)
         val state = MutableStateFlow(AppConnectionState(RouteState.Unknown, TunnelState.Disabled, ""))

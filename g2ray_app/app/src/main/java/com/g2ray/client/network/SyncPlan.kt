@@ -36,16 +36,20 @@ internal class SyncPlan(
             current: List<StoredG2RayProfile>, bundle: SyncResult.Bundle
         ): SyncPlan {
             require(bundle.profiles.isNotEmpty())
-            val known = current.associateBy { it.rawUri.trim() }
+            // The server renumbers #...-ipN labels whenever the edge ranking changes.
+            // Keep every saved row (including manual aliases) but compare the entire
+            // connection string, including credentials and encoded query, byte for byte.
+            fun key(uri: String) = uri.trim().substringBefore('#')
+            val known = current.mapTo(mutableSetOf()) { key(it.rawUri) }
             val owned = previous?.managedIds.orEmpty().toSet()
-            val incoming = bundle.profiles.distinctBy { it.rawUri.trim() }
-            val existing = incoming.mapNotNull { known[it.rawUri.trim()]?.id }.toSet()
+            val incoming = bundle.profiles.associateBy { key(it.rawUri) }
+            val existing = current.filter { key(it.rawUri) in incoming }.mapTo(mutableSetOf()) { it.id }
             val missing = current.filter { it.id in owned && it.id !in existing }.toMutableList()
             val added = mutableListOf<StoredG2RayProfile>()
             val updates = mutableMapOf<String, StoredG2RayProfile>()
             val now = System.currentTimeMillis()
-            for (p in incoming) {
-                if (p.rawUri.trim() in known) continue
+            for ((route, p) in incoming) {
+                if (route in known) continue
                 val old = missing.firstOrNull { it.transport == p.transport && it.address == p.address &&
                     it.port == p.port && it.sni == p.sni && it.displayName == p.name }
                 // A changed credential/path must not inherit measurements of the old route.
@@ -56,7 +60,7 @@ internal class SyncPlan(
                 }
             }
             return SyncPlan(accountId, previous, pair, current.associate { it.id to it.rawUri },
-                added, updates, missing.map { it.id }.toSet(), existing.size,
+                added, updates, missing.map { it.id }.toSet(), incoming.keys.count { it in known },
                 bundle.profiles.map { "${it.transport} ${it.sni!!.substringAfterLast('-').substringBefore('.')}" }
                     .distinct().joinToString(),
                 (owned.intersect(existing) + updates.keys + added.map { it.id }).toList(), bundle.etag)

@@ -404,21 +404,26 @@ class ReflectionXrayBridge internal constructor(
     override fun warmPairedRoute(standby: Boolean) =
         invokeRoute(if (standby) "g2rayWarmStandby" else "g2rayWarmPrimary")
 
-    override fun retiringRouteBytes(): Long? {
-        if (findInvokeMethodOrNull() == null) return null
-        val request = JSONObject().put("apiVersion", 1).put("method", "g2rayRetiringBytes")
-        val response = JSONObject(callInvoke(request.toString()))
-        if (response.opt("success") != true) return null
-        return (response.opt("data") as? Number)?.toLong()?.takeIf { it >= 0 }
+    private fun optionalRouteValue(method: String): Long? {
+        try {
+            if (findInvokeMethodOrNull() == null) return null
+            val request = JSONObject().put("apiVersion", 1).put("method", method)
+            val response = JSONObject(callInvoke(request.toString()))
+            if (response.opt("success") != true) return null
+            return when (val data = response.opt("data")) {
+                is Int -> data.toLong()
+                is Long -> data
+                else -> return null
+            }.takeIf { it >= 0L }
+        } catch (_: Exception) {
+            return null
+        }
     }
 
-    override fun pickStandbyEdge(): Int? {
-        if (findInvokeMethodOrNull() == null) return null
-        val request = JSONObject().put("apiVersion", 1).put("method", "g2rayPickStandby")
-        val response = JSONObject(callInvoke(request.toString()))
-        if (response.opt("success") != true) return null
-        return (response.opt("data") as? Int)?.takeIf { it in 0..2 }
-    }
+    override fun retiringRouteBytes(): Long? = optionalRouteValue("g2rayRetiringBytes")
+
+    override fun pickStandbyEdge(): Int? =
+        optionalRouteValue("g2rayPickStandby")?.takeIf { it in 0L..2L }?.toInt()
 
     override fun selectPairedRoute(standby: Boolean, edge: Int): Boolean {
         if (!standby) return invokeRoute("g2rayUsePrimary")

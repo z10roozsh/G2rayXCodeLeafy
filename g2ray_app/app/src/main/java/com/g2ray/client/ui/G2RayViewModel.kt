@@ -1001,6 +1001,7 @@ class G2RayViewModel internal constructor(
         if (!requireStableCommandSettings()) return
         if (currentWakeJob?.isActive == true) return
 
+        var readyAccountId: String? = null
         currentWakeJob = viewModelScope.launch {
             val selected = selectedCodespaceContext()
             val account = selected.account
@@ -1096,6 +1097,7 @@ class G2RayViewModel internal constructor(
                                 routeReady = false
                             )
                         }
+                        readyAccountId = account.id
                     }
                     is CodespaceWakeOutcome.Failed -> {
                         if (outcome.httpCode == 402 || outcome.workerResponse?.quota_blocked == true) {
@@ -1158,7 +1160,10 @@ class G2RayViewModel internal constructor(
             }
         }
         currentWakeJob?.invokeOnCompletion { cause ->
-            if (cause == null) viewModelScope.launch { autoOptimizeRoutesIfNeeded() }
+            val id = readyAccountId ?: return@invokeOnCompletion
+            if (cause == null) viewModelScope.launch {
+                if (repository.activeSelection.value.accountId == id) autoOptimizeRoutesIfNeeded()
+            }
         }
     }
 

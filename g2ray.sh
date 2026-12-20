@@ -1846,7 +1846,7 @@ blacklisted_route_candidates() {
 
 cached_route_candidate_ips() {
     [[ -s "$ROUTE_HEALTH_FILE" ]] || return 0
-    awk -F '\t' 'NF >= 5 && $3 == "200" && $5 == "true" {print $2}' "$ROUTE_HEALTH_FILE" 2>/dev/null \
+    awk -F '\t' 'NF >= 5 && $3 == "200" && $4 ~ /^[1-9][0-9]*$/ && length($4) <= 6 && $5 == "true" {print $2}' "$ROUTE_HEALTH_FILE" 2>/dev/null \
         | while IFS= read -r ip; do
             valid_ipv4 "$ip" && printf '%s\n' "$ip"
         done
@@ -2802,11 +2802,14 @@ mark_route_repair_attempt_if_allowed() {
     return 0
 }
 
+port_public_stamp_file() {
+    printf '%s' "${PORT_PUBLIC_STAMP_FILE}.${CODESPACE_NAME}.$1" | tr -c 'A-Za-z0-9._/-' '_'
+}
+
 ensure_codespace_port_public_for_port() {
     local port="$1" force="${2:-}" age stamp_file
     [[ "$port" =~ ^[0-9]+$ && "$port" -gt 0 && "$port" -le 65535 ]] || return 1
-    stamp_file="${PORT_PUBLIC_STAMP_FILE}.${CODESPACE_NAME}.${port}"
-    stamp_file=$(printf '%s' "$stamp_file" | tr -c 'A-Za-z0-9._/-' '_')
+    stamp_file=$(port_public_stamp_file "$port")
     age=$(stamp_age_sec "$stamp_file")
     if [[ "$force" != "force" && "$PORT_PUBLIC_TTL_SEC" =~ ^[0-9]+$ && "$age" -lt "$PORT_PUBLIC_TTL_SEC" ]]; then
         log_event INFO "port_public cached_ok port=${port} age_sec=${age} ttl=${PORT_PUBLIC_TTL_SEC}"
@@ -2883,15 +2886,23 @@ repair_codespace_port_route() {
         return 0
     fi
     log_event WARN "route_repair begin port=${XRAY_PORT} domain=${PORT_DOMAIN}"
+    # Never trust the previous success if publication fails or repair is interrupted.
+    _atomic_write "$(port_public_stamp_file "$XRAY_PORT")" 0 || return 1
+    local attempt timeout_sec
+    timeout_sec=$(gh_timeout_seconds)
+    local G2RAY_GH_TIMEOUT_SEC=$((timeout_sec < 6 ? timeout_sec : 6))
     run_gh codespace ports visibility "${XRAY_PORT}:private" -c "$CODESPACE_NAME" \
         </dev/null >/dev/null 2>&1 || true
     sleep 2
-    if ensure_codespace_port_public force; then
-        log_event INFO "route_repair public_ok port=${XRAY_PORT}"
-        ensure_optional_ws_port_public force >/dev/null 2>&1 \
-            || log_event WARN "route_repair ws_port_public_failed port=${WS_PORT}"
-        return 0
-    fi
+    for attempt in 1 2 3; do
+        if ensure_codespace_port_public force; then
+            log_event INFO "route_repair public_ok port=${XRAY_PORT} attempt=$attempt"
+            ensure_optional_ws_port_public force >/dev/null 2>&1 \
+                || log_event WARN "route_repair ws_port_public_failed port=${WS_PORT}"
+            return 0
+        fi
+        if (( attempt < 3 )); then sleep 1; fi
+    done
     log_event ERROR "route_repair public_failed port=${XRAY_PORT}"
     return 1
 }
@@ -4982,13 +4993,18 @@ clear_route_candidate_cooldown() {
     fi
 }
 
+valid_route_latency_ms() {
+    [[ "$1" =~ ^[1-9][0-9]{0,5}$ ]]
+}
+
 update_route_candidate_stats() {
     local ip="$1" code="${2:-0}" ms="${3:-0}" source="${4:-probe}" reason="${5:-}" usable=false checked tmp now_epoch stats_cutoff=""
     valid_ipv4 "$ip" || return 0
     [[ "$code" =~ ^[0-9]{3}$ ]] || code=0
-    [[ "$ms" =~ ^[0-9]+$ ]] || ms=0
+    valid_route_latency_ms "$ms" || ms=0
     [[ -n "$reason" ]] || reason=$(route_failure_reason_for_status "$code")
     xhttp_status_usable "$code" && usable=true
+    [[ "$usable" == false || "$ms" != 0 ]] || return 0
     checked=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)
     now_epoch=$(date -u +%s 2>/dev/null || printf '0')
     if [[ "$ROUTE_STATS_MAX_AGE_SEC" =~ ^[0-9]+$ && "$ROUTE_STATS_MAX_AGE_SEC" -gt 0 && "$now_epoch" =~ ^[0-9]+$ && "$now_epoch" -gt "$ROUTE_STATS_MAX_AGE_SEC" ]]; then
@@ -5020,7 +5036,7 @@ update_route_candidate_stats() {
             avg = stale ? 0 : (($5 ~ /^[0-9]+$/) ? $5 + 0 : 0)
             min = stale ? 0 : (($6 ~ /^[0-9]+$/) ? $6 + 0 : 0)
             max = stale ? 0 : (($7 ~ /^[0-9]+$/) ? $7 + 0 : 0)
-            ewma = stale ? 0 : (($12 ~ /^[0-9]+$/) ? $12 + 0 : avg)
+            ewma = stale ? 0 : (($12 ~ /^[0-9]+$/ && $12 + 0 > 0) ? $12 + 0 : avg)
             recent_failures = stale ? 0 : (($13 ~ /^[0-9]+$/) ? $13 + 0 : 0)
             variation = stale ? 0 : (($15 ~ /^[0-9]+$/) ? $15 + 0 : 0)
             if (usable == "true") {
@@ -5068,6 +5084,10 @@ update_route_candidate_stats() {
 
 record_route_candidate_health() {
     local ip="$1" code="$2" ms="$3" source="${4:-probe}" reason="${5:-}" usable=false checked
+    if ! valid_route_latency_ms "$ms"; then
+        xhttp_status_usable "$code" && return 0
+        ms=0
+    fi
     checked=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)
     [[ -n "$reason" ]] || reason=$(route_failure_reason_for_status "$code")
     xhttp_status_usable "$code" && usable=true
@@ -5280,9 +5300,10 @@ _refresh_route_candidate_health_impl() {
             rm -f "$f" 2>/dev/null || true
             IFS=$'\t' read -r _ip _source _code _ms _reason <<< "$row"
             valid_ipv4 "$_ip" || continue
+            if xhttp_status_usable "$_code" && ! valid_route_latency_ms "$_ms"; then continue; fi
             probed_count=$((probed_count + 1))
             record_route_candidate_health "$_ip" "$_code" "$_ms" "$_source" "$_reason"
-            if xhttp_status_usable "$_code" && [[ "$_ms" =~ ^[0-9]+$ ]] && (( _ms < best_ms )); then
+            if xhttp_status_usable "$_code" && (( _ms < best_ms )); then
                 best_ip="$_ip"
                 best_code="$_code"
                 best_ms="$_ms"
@@ -5422,7 +5443,7 @@ cached_usable_fallback_ips() {
             }
             next
         }
-        NF >= 5 && $3 == "200" && $5 == "true" {
+        NF >= 5 && $3 == "200" && $4 ~ /^[1-9][0-9]*$/ && length($4) <= 6 && $5 == "true" {
             ip = $2
             latency = ($4 ~ /^[0-9]+$/) ? $4 + 0 : 99999999
             total = ((ip in samples) && samples[ip] > 0) ? samples[ip] : 1
@@ -5521,7 +5542,7 @@ route_candidate_health_summary() {
         }
         NF >= 5 {
             ip = $2
-            record_usable = ($3 == "200" && $5 == "true")
+            record_usable = ($3 == "200" && $4 ~ /^[1-9][0-9]*$/ && length($4) <= 6 && $5 == "true")
             usable_rank = record_usable ? 0 : 1
             latency = ($4 ~ /^[0-9]+$/) ? $4 + 0 : 99999999
             total = ((ip in samples) && samples[ip] > 0) ? samples[ip] : 1

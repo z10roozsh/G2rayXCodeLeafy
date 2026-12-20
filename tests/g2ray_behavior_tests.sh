@@ -1465,6 +1465,26 @@ test_fast_errors_do_not_improve_route_rank() {
     pass 'fast HTTP errors and timeouts cannot improve route latency or rank'
 }
 
+test_route_latency_rejects_invalid_success_and_preserves_average() {
+    reset_runtime_paths
+    local now bad
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '20.0.0.1\t100\t100\t0\t1000\t1000\t1000\t1000\t200\ttrue\t%s\t0\t0\tready\t0\n' "$now" > "$ROUTE_STATS_FILE"
+    update_route_candidate_stats 20.0.0.1 502 20
+    awk -F '\t' '$12 == 1000 && $4 == 1 { ok=1 } END { exit !ok }' "$ROUTE_STATS_FILE" \
+        || fail 'fast error reduced an established average when the cached EWMA was zero'
+    for bad in 0 -50 0.2 08 bad 999999999999999999999999; do
+        record_route_candidate_health 20.0.0.1 200 "$bad" dns ready
+    done
+    awk -F '\t' '$2 == 101 && $12 == 1000 { ok=1 } END { exit !ok }' "$ROUTE_STATS_FILE" \
+        || fail 'invalid success changed route history'
+    [[ ! -s "$ROUTE_HEALTH_FILE" ]] || fail 'invalid success was exported as a fast edge'
+    printf '%s\t20.0.0.2\t200\t0\ttrue\tdns\tready\n' "$now" > "$ROUTE_HEALTH_FILE"
+    record_route_candidate_health 20.0.0.3 200 250 dns ready
+    [[ "$(cached_usable_fallback_ips)" == 20.0.0.3 ]] || fail 'legacy zero-ms route survived export'
+    pass 'invalid timing cannot promote a route or corrupt an established estimate'
+}
+
 test_route_candidate_stats_reset_expired_target_history() {
     reset_runtime_paths
     ROUTE_STATS_MAX_AGE_SEC=60
@@ -5639,6 +5659,30 @@ test_dns_discovery_skips_retired_json_service() {
     pass "DNS discovery skips retired JSON service and retains working providers"
 }
 
+test_route_repair_retries_public_only_and_invalidates_old_visibility() (
+    reset_runtime_paths
+    local calls="$TMP_ROOT/visibility-repair" required=2
+    active_tunnel_recent() { return 1; }
+    inbound_tunnel_connection_present() { return 1; }
+    ensure_optional_ws_port_public() { return 0; }
+    sleep() { :; }
+    run_gh() {
+        printf '%s\n' "$4" >> "$calls"
+        [[ "$4" == *:private ]] || (( $(grep -c ':public' "$calls") >= required ))
+    }
+    repair_codespace_port_route || fail 'transient public failure left port private'
+    [[ "$(grep -c ':private' "$calls")" == 1 && "$(grep -c ':public' "$calls")" == 2 ]] \
+        || fail 'repair toggled the private port more than once or retried after success'
+    : > "$calls"
+    required=4
+    if repair_codespace_port_route; then fail 'failed visibility recovery reported success'; fi
+    [[ "$(grep -c ':private' "$calls")" == 1 && "$(grep -c ':public' "$calls")" == 3 ]] \
+        || fail 'public repair was not bounded'
+    ensure_codespace_port_public || fail 'subsequent health check failed'
+    [[ "$(grep -c ':public' "$calls")" == 4 ]] || fail 'stale public stamp masked failed repair'
+    pass 'visibility repair retries only publication and invalidates stale success on failure'
+)
+
 test_route_repair_preserves_active_sessions_for_all_callers() {
     (
         reset_runtime_paths
@@ -5903,6 +5947,7 @@ test_codespace_bundle_primary_write_failure_still_fails
 test_runtime_diagnostics_report_deployed_versions_and_policy
 test_supervisor_reconnect_defers_long_route_verification
 test_route_repair_preserves_active_sessions_for_all_callers
+test_route_repair_retries_public_only_and_invalidates_old_visibility
 test_interactive_attach_defers_slow_route_settling
 test_lock_claim_publishes_owner_atomically
 test_file_lock_fallback_times_out_and_recovers_stale_claims
@@ -5939,6 +5984,7 @@ test_cached_route_order_does_not_overweight_tiny_reliability_delta
 test_last_good_route_decays_before_breaking_ties
 test_route_candidate_stats_track_average_and_success_rate
 test_fast_errors_do_not_improve_route_rank
+test_route_latency_rejects_invalid_success_and_preserves_average
 test_route_candidate_stats_reset_expired_target_history
 test_route_candidate_stats_prune_expired_non_target_rows
 test_xray_stats_use_inbound_counters_only

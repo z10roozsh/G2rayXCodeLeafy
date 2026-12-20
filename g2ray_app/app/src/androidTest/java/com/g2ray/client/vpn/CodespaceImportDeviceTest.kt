@@ -262,7 +262,7 @@ class CodespaceImportDeviceTest {
         require(previous == null || previous.port == pair.port && previous.secret == pair.secret)
         val client = ConfigSync()
         val result = runBlocking { client.fetch(pair, null) }
-        check(result is SyncResult.Bundle) { "Live fetch: ${(result as SyncResult.Status).name}" }
+        check(result is SyncResult.Bundle) { "Live fetch: ${(result as? SyncResult.Status)?.name ?: "Retry later"}" }
         require(result.profiles.all { it.uuid in credentials }) { "Server credential differs from saved routes" }
         val validator = requireNotNull(result.etag)
         check(runBlocking { client.fetch(pair, validator) } == SyncResult.Status.Current)

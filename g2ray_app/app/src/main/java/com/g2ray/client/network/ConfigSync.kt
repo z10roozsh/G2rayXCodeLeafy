@@ -48,6 +48,7 @@ private fun strictObject(raw: ByteArray): Map<*, *> {
 }
 
 internal sealed interface SyncResult {
+    class RetryLater(val delayMs: Long) : SyncResult
     class Bundle(val profiles: List<G2RayProfile>, val etag: String?) : SyncResult
     enum class Status(val text: String) : SyncResult {
         Current("Up to date"), Unauthorized("Unauthorized: check pairing"),
@@ -99,7 +100,15 @@ internal class ConfigSync(private val client: OkHttpClient = defaultClient) {
                 when (response.code) {
                     304 -> if (etag != null) SyncResult.Status.Current else SyncResult.Status.Invalid
                     401, 403 -> SyncResult.Status.Unauthorized
-                    429 -> SyncResult.Status.Limited
+                    429, 503 -> {
+                        val hint = response.header("Retry-After")
+                        val delay = retryAfterDelayMs(hint, System.currentTimeMillis())
+                        when {
+                            delay != null -> SyncResult.RetryLater(delay)
+                            hint != null || response.code == 429 -> SyncResult.Status.Limited
+                            else -> SyncResult.Status.Unavailable
+                        }
+                    }
                     200 -> {
                         val body = response.body ?: return@executeCancellable SyncResult.Status.Invalid
                         if (body.contentLength() > LIMIT || body.source().request(LIMIT + 1)) {

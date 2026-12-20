@@ -44,8 +44,11 @@ internal class PortableSetup(
         profiles.forEach { row ->
             require(row.accountId in owners)
             val p = VlessUriParser.parse(row.rawUri).getOrThrow()
+            // A backup from the old Android form decoder may have stored a space for a raw '+'.
+            val pathMatches = row.path == p.path || ('+' in p.path &&
+                row.path == android.net.Uri.parse(row.rawUri).getQueryParameter("path"))
             require(row.transport == p.transport && row.address == p.address && row.port == p.port &&
-                row.sni == p.sni.orEmpty() && row.hostHeader == p.hostHeader.orEmpty() && row.path == p.path)
+                row.sni == p.sni.orEmpty() && row.hostHeader == p.hostHeader.orEmpty() && pathMatches)
         }
         selection.accountId?.let { require(it in owners) }
         selection.profileId?.let { require(configs.getValue(it).accountId == selection.accountId) }

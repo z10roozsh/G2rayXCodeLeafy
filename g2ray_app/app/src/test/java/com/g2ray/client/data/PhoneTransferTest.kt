@@ -119,6 +119,9 @@ class PhoneTransferTest {
             PortableSetup(setup.accounts, setup.keys, profiles, setup.selection, setup.worker,
                 mapOf(id to setup.bindings.getValue(owner)), setup.settings).validate()
         assertThrows(Exception::class.java) { validate(id = other) }
+        val legacy = row.copy(rawUri = row.rawUri.replace("path=${row.path}", "path=/a+b%2Bc"), path = "/a b+c")
+        validate(listOf(legacy) + setup.profiles.drop(1))
+        assertThrows(Exception::class.java) { validate(listOf(legacy.copy(path = "/a b c")) + setup.profiles.drop(1)) }
         assertThrows(Exception::class.java) { validate(setup.profiles + row) }
         assertThrows(Exception::class.java) { validate(listOf(row.copy(address = "bad.test")) + setup.profiles.drop(1)) }
         assertThrows(Exception::class.java) { validate(setup.profiles.map { it.copy(accountId = other) }) }

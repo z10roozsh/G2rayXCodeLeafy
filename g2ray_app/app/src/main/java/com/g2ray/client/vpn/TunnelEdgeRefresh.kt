@@ -71,6 +71,7 @@ internal object TunnelEdgeRefresh {
         } finally {
             client.dispatcher.cancelAll()
             client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
         }
     }
 }

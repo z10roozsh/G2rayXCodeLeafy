@@ -13,6 +13,23 @@ import org.robolectric.RobolectricTestRunner
 
 @RunWith(RobolectricTestRunner::class)
 class VlessUriParserTest {
+    @Test
+    fun literalPlusIsDataInTransportFieldsWithoutChangingFormEncodedWhitespaceOrTlsGuards() {
+        val link = "vless://00000000-0000-0000-0000-000000000000@example.com:443" +
+            "?encryption=none&security=tls&sni=example.com&type=xhttp&host=example.com" +
+            "&path=%2Fa+b%2Bc%20d%252B&mode=packet-up&alpn=h2&fp=unsafe&cs=A+B%2BC" +
+            "&fm=%7B%22value%22:%22a+b%22%7D&extra=%7B%22value%22:%22x+y%22%7D"
+        val p = VlessUriParser.parse(link).getOrThrow()
+        assertEquals("/a+b+c d%2B", p.path)
+        assertEquals("A+B+C", p.cipherSuites)
+        assertEquals("a+b", JSONObject(p.finalMaskJson!!).getString("value"))
+        assertEquals("x+y", JSONObject(p.xhttpExtraJson!!).getString("value"))
+        assertEquals(link, p.rawUri)
+        val form = VlessUriParser.parse(link.replace(":%22x+y", ":+%22x%2By")).getOrThrow()
+        assertEquals("x+y", JSONObject(form.xhttpExtraJson!!).getString("value"))
+        assertTrue(VlessUriParser.parse("$link&allowInsecure=+true").isFailure)
+    }
+
 
     @Test
     fun parse_wsEarlyData_preservesNestedQueryAndDiscoveredRouteIdentity() {

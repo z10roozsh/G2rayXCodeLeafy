@@ -9,6 +9,7 @@ import tempfile
 import time
 import threading
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "g2ray_sync", Path(__file__).resolve().parents[1] / "scripts" / "g2ray-sync-server.py"
@@ -18,6 +19,17 @@ SPEC.loader.exec_module(sync)
 
 
 class SyncLifecycleTest(unittest.TestCase):
+    def test_failed_key_rotation_keeps_existing_key_without_leaving_a_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "key"
+            sync.rotate_key(key)
+            before = key.read_bytes()
+            with patch.object(sync.os, "replace", side_effect=OSError("failed replacement")):
+                with self.assertRaises(OSError):
+                    sync.rotate_key(key)
+            self.assertEqual(list(Path(tmp).iterdir()), [key])
+            self.assertTrue(key.read_bytes() == before)
+
     def test_check_export_is_read_only_and_never_discloses_a_pairing_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             key, bundle = Path(tmp) / "key", Path(tmp) / "bundle"

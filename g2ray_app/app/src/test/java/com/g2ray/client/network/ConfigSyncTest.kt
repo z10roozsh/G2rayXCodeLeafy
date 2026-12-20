@@ -291,6 +291,10 @@ class ConfigSyncTest {
             assertTrue(resumed.isActive)
             assertNull(controller.results.value[id])
             state.value = state.value.copy(usingStandby = false)
+            yield()
+            assertTrue(resumed.isActive)
+            assertEquals(0, calls)
+            state.value = state.value.copy(activeAccountId = id)
             withTimeout(5_000L) { resumed.join() }
             coroutineContext[kotlinx.coroutines.Job]!!.children.toList().forEach { it.join() }
             assertEquals(1, calls)
@@ -402,6 +406,66 @@ class ConfigSyncTest {
                 client.connectionPool.evictAll()
                 client.dispatcher.executorService.shutdown()
             }
+        }
+    }
+
+    @Test fun syncHonorsShortAndLongServerRetryHintsWithoutPolling() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        for ((code, seconds) in listOf(429 to 60, 503 to 120, 429 to 1800)) {
+            var now = 10L
+            var calls = 0
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                Response.Builder().request(chain.request()).code(if (++calls == 1) code else 304)
+                    .message("fixture").header("Retry-After", seconds.toString())
+                    .protocol(Protocol.HTTP_1_1).body("".toResponseBody()).build()
+            }.build()
+            try {
+                val controller = ConfigSyncController(repo, this, ConfigSync(client), { now },
+                    waitForForwarding = { fail("No automatic retry during Retry-After") }) { false }
+                val state = MutableStateFlow(AppConnectionState(RouteState.Ready, TunnelState.Connected, "",
+                    activeAccountId = id, tunnelVerified = true))
+                controller.refreshOnForeground(true, state)
+                now += seconds * 1000L - 1
+                controller.refreshOnForeground(true, state)
+                assertEquals(1, calls)
+                now++
+                controller.refreshOnForeground(true, state)
+                assertEquals(2, calls)
+                assertFalse(controller.results.value.getValue(id).error)
+            } finally {
+                client.connectionPool.evictAll()
+                client.dispatcher.executorService.shutdown()
+            }
+        }
+    }
+
+    @Test fun deferredAutomaticAdditionIsRevalidatedOnNextEligibleVisit() = runBlocking {
+        repo.applySync(plan("/old"), true)
+        var now = 0L
+        var ready = false
+        var calls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val path = if (++calls == 1) "/stale" else "/fresh"
+            val body = json(uri("/old")).replace("]}", ",\"${uri(path)}\"]}")
+            Response.Builder().request(chain.request()).code(200).message("OK")
+                .protocol(Protocol.HTTP_1_1).body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val controller = ConfigSyncController(repo, this, ConfigSync(client), { now },
+                connectedAppendAllowed = { ready }) { false }
+            val state = MutableStateFlow(AppConnectionState(RouteState.Ready, TunnelState.Connected, "",
+                activeAccountId = id, tunnelVerified = true))
+            controller.refreshOnForeground(true, state)
+            assertNotNull(controller.results.value.getValue(id).plan)
+            ready = true
+            now += 60_000L
+            controller.refreshOnForeground(true, state)
+            assertEquals(2, calls)
+            assertEquals(listOf("/old", "/fresh"), repo.profiles.value.map { it.path })
+            assertNull(controller.results.value.getValue(id).plan)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
         }
     }
 

@@ -4,7 +4,6 @@ import android.net.Uri
 import com.g2ray.client.model.G2RayProfile
 import com.g2ray.client.model.Transport
 import com.squareup.moshi.JsonReader
-import java.net.URLDecoder
 import okio.Buffer
 import org.json.JSONObject
 
@@ -169,13 +168,25 @@ object VlessUriParser {
             val type = parsed.getQueryParameter("type")?.lowercase() ?: ""
             val sni = parsed.getQueryParameter("sni")
             val headerHost = parsed.getQueryParameter("host")
-            val path = parsed.getQueryParameter("path")
+            // Android decodes '+' as form whitespace. Transport values may contain literal pluses.
+            val query = parsed.encodedQuery
+            val payload = if (query != null && '+' in query) {
+                parsed.buildUpon().encodedQuery(query.replace("+", "%2B")).build()
+            } else parsed
+            fun jsonParameter(key: String, value: String, message: String): String = try {
+                parseJsonObject(value, message).toString()
+            } catch (invalid: IllegalArgumentException) {
+                // Older form-encoded links use '+' between JSON tokens.
+                if (payload === parsed || '+' !in value) throw invalid
+                parseJsonObject(parsed.getQueryParameter(key)?.trim() ?: throw invalid, message).toString()
+            }
+            val path = payload.getQueryParameter("path")
             require(!path.isNullOrBlank()) { "Missing path" }
             require(path.startsWith("/")) { "Path must start with /" }
             val mode = parsed.getQueryParameter("mode")?.trim()?.lowercase()
-            val extra = parsed.getQueryParameter("extra")
-            val rawFinalMask = parsed.getQueryParameter("fm")?.trim()?.takeIf { it.isNotEmpty() }
-            val cipherSuites = parsed.getQueryParameter("cs")?.trim()?.takeIf { it.isNotEmpty() }
+            val extra = payload.getQueryParameter("extra")
+            val rawFinalMask = payload.getQueryParameter("fm")?.trim()?.takeIf { it.isNotEmpty() }
+            val cipherSuites = payload.getQueryParameter("cs")?.trim()?.takeIf { it.isNotEmpty() }
             val alpnParam = parsed.getQueryParameter("alpn") ?: ""
             val alpn = alpnParam
                 .split(",")
@@ -208,12 +219,12 @@ object VlessUriParser {
             val xhttpExtraJson = extra?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 require(transport == Transport.XHTTP) { "XHTTP extra requires type=xhttp" }
                 require(it.length <= MAX_XHTTP_EXTRA_CHARS) { "XHTTP extra JSON is too large" }
-                parseJsonObject(it, "Invalid XHTTP extra JSON object").toString()
+                jsonParameter("extra", it, "Invalid XHTTP extra JSON object")
             }
 
             val finalMaskJson = rawFinalMask?.let {
                 require(it.length <= MAX_FINAL_MASK_CHARS) { "FinalMask JSON is too large" }
-                parseJsonObject(it, "Invalid FinalMask JSON").toString()
+                jsonParameter("fm", it, "Invalid FinalMask JSON")
             }
             cipherSuites?.let {
                 require(it.length <= MAX_CIPHER_SUITES_CHARS) { "Cipher suites value is too large" }

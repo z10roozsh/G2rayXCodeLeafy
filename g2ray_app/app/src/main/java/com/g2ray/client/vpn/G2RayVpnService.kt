@@ -1791,6 +1791,7 @@ class G2RayVpnService : VpnService() {
                 tunnelState = tunnelState,
                 message = message,
                 routeReady = tunnelState == TunnelState.Connected && tunnelVerified,
+                activeAccountId = if (tunnelState == TunnelState.Connected) activeAccountId else previous.activeAccountId,
                 usingStandby = tunnelState == TunnelState.Connected && activeStandbyName != null,
                 tunnelVerified = tunnelVerified,
                 downloadBps = if (resetSpeed || !hasMeasuredTunnelTraffic) 0 else previous.downloadBps,
@@ -3233,7 +3234,7 @@ class G2RayVpnService : VpnService() {
 
         while (remainingMs() > 0L && desiredConnected && !destroyed) {
             val ready = try {
-                val dnsBudget = remainingMs()
+                val dnsBudget = minOf(3_000L, remainingMs())
                 if (dnsBudget <= 0L) break
                 val addrs = withTimeoutOrNull(dnsBudget) {
                     interruptibleDnsLookup { SocketProtector.lookupControlPlane(profile.address) }

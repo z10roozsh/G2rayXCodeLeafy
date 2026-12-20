@@ -23,13 +23,15 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class SyncView(
     val message: String,
     val plan: SyncPlan? = null,
     val busy: Boolean = false,
     val error: Boolean = false,
-    val retryAfterWake: Boolean = false
+    val retryAfterWake: Boolean = false,
+    val deferredAddition: Boolean = false
 )
 
 internal class ConfigSyncController(
@@ -62,23 +64,28 @@ internal class ConfigSyncController(
         fun stillSelected() = repository.activeSelection.value.accountId == id && repository.pairing(id) === binding
         fun verifiedPrimary(s: AppConnectionState) =
             s.tunnelState == TunnelState.Connected && s.tunnelVerified && !s.usingStandby &&
-                (s.activeAccountId == null || s.activeAccountId == id)
+                s.activeAccountId == id
+        suspend fun awaitPrimary() = withTimeoutOrNull(120_000L) {
+            state.first { !stillSelected() || verifiedPrimary(it) }
+            stillSelected() && verifiedPrimary(state.value)
+        } == true
         // A tile launch can arrive while the old physical network is still the default.
         // Wait only for this foreground visit, without delaying startup or polling.
         if (connectRequested || state.value.tunnelState !in setOf(
                 TunnelState.Disabled, TunnelState.Disconnected, TunnelState.Error
             )
         ) {
-            state.first(::verifiedPrimary)
+            if (!awaitPrimary()) return
         }
         if (!stillSelected()) return
+        val before = results.value[id]
         refreshActiveIfDue()
         jobs[id]?.join()
 
         // The VPN port can be ready before the private sync service is forwarded.
         // Retry only this automatic failure, once, while the same visit is active.
-        val failed = results.value[id]?.takeIf { it.retryAfterWake } ?: return
-        state.first(::verifiedPrimary)
+        val failed = results.value[id]?.takeIf { it !== before && it.retryAfterWake } ?: return
+        if (!awaitPrimary()) return
         waitForForwarding()
         if (stillSelected() && verifiedPrimary(state.value) && results.value[id] === failed) {
             fetch(id, automatic = true, afterWake = true)
@@ -87,15 +94,16 @@ internal class ConfigSyncController(
 
     fun refreshActiveIfDue() {
         val id = repository.activeSelection.value.accountId ?: return
-        if (repository.pairing(id)?.automatic != true || results.value[id]?.plan != null) return
+        if (repository.pairing(id)?.automatic != true) return
         if (elapsedMs() < (nextCheck[id] ?: 0L)) return
         fetch(id, automatic = true)
     }
 
     fun fetch(id: String, code: String? = null, automatic: Boolean = false, afterWake: Boolean = false) {
         if (jobs[id]?.isActive == true) return
-        results.value[id]?.plan?.let { pending ->
-            if (!automatic) show(id, SyncView("${pending.summary}\nApply sync or Cancel before checking again.", pending))
+        val pending = results.value[id]
+        if (pending?.plan != null && !(automatic && pending.deferredAddition)) {
+            if (!automatic) show(id, SyncView("${pending.plan.summary}\nApply sync or Cancel before checking again.", pending.plan))
             return
         }
         val previous = repository.pairing(id)
@@ -131,6 +139,9 @@ internal class ConfigSyncController(
                     return@launch
                 }
                 when (result) {
+                    is SyncResult.RetryLater -> show(id, SyncView(
+                        "Server requested a delay. Check again in ${(result.delayMs + 999) / 1000}s.", error = true
+                    ))
                     is SyncResult.Status -> show(id, SyncView(
                         result.text, error = result != SyncResult.Status.Current,
                         retryAfterWake = automatic && !afterWake && result == SyncResult.Status.Unavailable
@@ -151,12 +162,17 @@ internal class ConfigSyncController(
                         ) {
                             show(id, SyncView("Auto-sync: ${plan.summary}"))
                         } else {
-                            show(id, SyncView(plan.summary, plan))
+                            // Retry only additions blocked by a transient state, never a manual or retirement preview.
+                            show(id, SyncView(plan.summary, plan, deferredAddition = automatic && plan.additive))
                         }
                     }
                 }
                 // Slow or sleeping hosts get a short retry window, never a busy retry loop.
-                nextCheck[id] = elapsedMs() + if (result == SyncResult.Status.Unavailable) 60_000L else 15 * 60_000L
+                nextCheck[id] = elapsedMs() + when {
+                    result is SyncResult.RetryLater -> result.delayMs.coerceAtLeast(1_000L)
+                    result == SyncResult.Status.Unavailable || results.value[id]?.deferredAddition == true -> 60_000L
+                    else -> 15 * 60_000L
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

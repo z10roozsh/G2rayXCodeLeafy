@@ -2803,7 +2803,8 @@ mark_route_repair_attempt_if_allowed() {
 }
 
 port_public_stamp_file() {
-    printf '%s' "${PORT_PUBLIC_STAMP_FILE}.${CODESPACE_NAME}.$1" | tr -c 'A-Za-z0-9._/-' '_'
+    local port="$1"
+    printf '%s' "${PORT_PUBLIC_STAMP_FILE}.${CODESPACE_NAME}.${port}" | tr -c 'A-Za-z0-9._/-' '_'
 }
 
 ensure_codespace_port_public_for_port() {

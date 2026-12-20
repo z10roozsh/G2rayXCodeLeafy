@@ -684,7 +684,15 @@ function failedAuthKey(request) {
       const groups = canonical.includes("::")
         ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
         : head;
-      identity = groups.slice(0, 4).join(":") + "::/64";
+      if (groups.slice(0, 5).every((group) => group === "0") && groups[5] === "ffff") {
+        // Share a bucket with the equivalent IPv4 literal, not every mapped client.
+        identity = groups.slice(6).flatMap((group) => {
+          const pair = parseInt(group, 16);
+          return [pair >> 8, pair & 255];
+        }).join(".");
+      } else {
+        identity = groups.slice(0, 4).join(":") + "::/64";
+      }
     } catch {
       identity = "unknown";
     }
@@ -1665,13 +1673,14 @@ function configuredCooldownSeconds(env, name, fallback, max) {
 
 async function probeCodespaceRoutes(name, routePorts, env, options = {}) {
   const ports = normalizeRoutePorts(routePorts);
-  const probes = await Promise.all(ports.map(async (port, index) => {
+  const optional = new AbortController();
+  const checks = ports.map(async (port, index) => {
     const startedAt = Date.now();
     // Only the primary XHTTP route gates readiness. An optional WS endpoint
     // cannot pass OPTIONS, so do not spend a full settling loop on it.
     let probe;
     if (index > 0) {
-      probe = await probeXhttpRoute(name, port, 1, startedAt, env);
+      probe = await probeXhttpRoute(name, port, 1, startedAt, env, Infinity, optional.signal);
     } else if (options.warm === true) {
       const firstProbe = await probeXhttpRoute(name, port, 1, startedAt, env, routeDeadline(env, startedAt));
       // Confirm concurrently with optional diagnostics, on this port's budget.
@@ -1682,9 +1691,17 @@ async function probeCodespaceRoutes(name, routePorts, env, options = {}) {
       probe = await waitForXhttpRoute(name, port, env);
     }
     return { ...probe, port };
-  }));
-  const primary = probes.find((probe) => probe.port === ports[0]) || probes[0];
+  });
+  const primary = await checks[0];
   const primaryReady = isRouteReadyProbe(primary);
+  // Preserve the complete fallback search if the primary failed.
+  const grace = primaryReady && ports.length > 1 ? setTimeout(() => optional.abort(), 50) : null;
+  let probes;
+  try {
+    probes = await Promise.all(checks);
+  } finally {
+    if (grace != null) clearTimeout(grace);
+  }
   const preferred = probes.find((probe) => isRouteReadyProbe(probe))
     || probes.find((probe) => probe.usable)
     || probes[0];
@@ -1758,7 +1775,7 @@ async function waitForXhttpRoute(name, port, env, initialProbe = null, startedAt
   return last;
 }
 
-async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(), env = {}, deadline = Infinity) {
+async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(), env = {}, deadline = Infinity, signal) {
   const url = routeUrl(name, port, env);
   const probeStartedAt = Date.now();
   const timedOut = {
@@ -1772,6 +1789,7 @@ async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(),
     const timeoutMs = Math.min(remaining, configuredMs(env, "ROUTE_FETCH_TIMEOUT_MS", ROUTE_FETCH_TIMEOUT_MS, 100, 30000));
     const res = await fetchWithTimeout(url, {
       method: "OPTIONS",
+      signal,
       headers: { "Access-Control-Request-Method": "POST" },
       redirect: "manual"
     }, timeoutMs);
@@ -1789,6 +1807,10 @@ async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(),
       route_failure_reason: routeFailureReason(res.status, null, res.headers.get("location"))
     };
   } catch (error) {
+    if (signal?.aborted) {
+      return { ...timedOut, waited_ms: Date.now() - startedAt, error: "optional_probe_cancelled",
+        route_failure_reason: "optional_probe_cancelled" };
+    }
     const reason = routeFailureReason(0, error);
     return {
       url,
@@ -1805,7 +1827,10 @@ async function probeXhttpRoute(name, port, attempts = 1, startedAt = Date.now(),
 
 async function fetchWithTimeout(input, init = {}, timeoutMs = FETCH_TIMEOUT_MS, consumeResponse = null) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, timeoutMs);
+  if (init.signal?.aborted) abort();
+  else init.signal?.addEventListener("abort", abort, { once: true });
   try {
     const response = await fetch(input, {
       ...init,
@@ -1819,6 +1844,7 @@ async function fetchWithTimeout(input, init = {}, timeoutMs = FETCH_TIMEOUT_MS, 
     return response;
   } finally {
     clearTimeout(timer);
+    init.signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -2182,6 +2208,7 @@ let lastStatusText = "";
 let polling = false;
 let pollTimer = null;
 let pollAfterSeconds = 5;
+let pollsRemaining = 0;
 
 document.getElementById("start").addEventListener("click", startWake);
 document.getElementById("health").addEventListener("click", checkHealth);
@@ -2250,7 +2277,7 @@ async function loadCodespaces() {
     codespaceSelect.disabled = codespaceSelect.options.length === 0;
     return !codespaceSelect.disabled;
   } catch (error) {
-    codespaceSelect.innerHTML = "<option value=\"\">Codespace load failed</option>";
+    codespaceSelect.innerHTML = '<option value="">Codespace load failed</option>';
     codespaceSelect.disabled = true;
     renderError(error);
     return false;
@@ -2263,12 +2290,14 @@ async function ensureCodespaceSelection() {
 }
 
 async function startWake() {
+  clearPolling();
+  pollsRemaining = 60;
   polling = true;
   setButtons(true);
   const steps = ["Authenticating wake secret", "Calling GitHub start API", "Codespace started", "Checking XHTTP route", "Route ready or settling"];
   setProgress(steps, 0);
   try {
-    if (!(await ensureCodespaceSelection())) return;
+    if (!(await ensureCodespaceSelection())) return clearPolling();
     setProgress(steps, 1);
     const data = await callApi("/api/wake");
     setProgress(steps, data.route_ready ? 4 : data.start_accepted ? 3 : data.ok ? 4 : 1);
@@ -2277,6 +2306,7 @@ async function startWake() {
       scheduleHealthPoll();
     }
   } catch (error) {
+    clearPolling();
     renderError(error);
   } finally {
     setButtons(false);
@@ -2284,10 +2314,12 @@ async function startWake() {
 }
 
 async function checkHealth() {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = null;
   setButtons(true);
   setProgress(["Authenticating wake secret", "Checking GitHub state", "Probing XHTTP route", "Showing result"], 1);
   try {
-    if (!(await ensureCodespaceSelection())) return;
+    if (!(await ensureCodespaceSelection())) return clearPolling();
     const data = await callApi("/api/health");
     setProgress(["Authenticating wake secret", "Checking GitHub state", "Probing XHTTP route", "Showing result"], 3);
     renderResult(data);
@@ -2295,6 +2327,7 @@ async function checkHealth() {
       scheduleHealthPoll();
     }
   } catch (error) {
+    clearPolling();
     renderError(error);
   } finally {
     setButtons(false);
@@ -2329,14 +2362,24 @@ function shouldPollRoute(data) {
 
 function scheduleHealthPoll() {
   if (!polling) return;
+  if (pollsRemaining <= 0) {
+    clearPolling();
+    setProgress(["Polling limit reached. Check health to refresh."], 0);
+    return;
+  }
+  pollsRemaining -= 1;
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = setTimeout(checkHealth, Math.max(1, pollAfterSeconds) * 1000);
 }
 
-function stopPolling() {
+function clearPolling() {
   polling = false;
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
+}
+
+function stopPolling() {
+  clearPolling();
   setProgress(["Polling stopped manually"], 0);
 }
 
@@ -2344,9 +2387,8 @@ function renderResult(data) {
   const route = data.route_probe || {};
   const routeReady = data.route_ready === true;
   const checkedAt = new Date().toISOString();
-  pollAfterSeconds = Number.isFinite(Number(data.poll_after_seconds || data.retry_after_seconds))
-    ? Number(data.poll_after_seconds || data.retry_after_seconds)
-    : 5;
+  const hint = Number(data.poll_after_seconds ?? data.retry_after_seconds);
+  pollAfterSeconds = Number.isFinite(hint) && hint > 0 ? Math.min(hint, 2147483) : 5;
   document.getElementById("githubState").textContent = data.state || (data.ok ? "Available" : "Problem");
   document.getElementById("routeState").textContent = routeReady ? "Route ready" : route.http_status ? "HTTP " + route.http_status : "Not reachable";
   document.getElementById("routeState").className = routeReady ? "good" : route.http_status === 404 ? "warn" : "bad";
@@ -2383,11 +2425,7 @@ function renderResult(data) {
     "next_action=" + (data.next_action || ""),
     "message=" + (data.message || data.error || "")
   ].join("\\n");
-  if (routeReady) {
-    polling = false;
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = null;
-  }
+  if (!shouldPollRoute(data)) clearPolling();
 }
 
 function routeSettlingFailureText(data, route, routeReady) {

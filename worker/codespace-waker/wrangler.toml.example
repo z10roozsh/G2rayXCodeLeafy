@@ -26,13 +26,15 @@ CODESPACE_NAME = "YOUR_CODESPACE_NAME"
 
 # Scheduled quota revival has been retired. Remove old dashboard Cron Triggers.
 
+# To use dashboard variables instead of a KV registry:
+# CODESPACE_REGISTRY_SOURCE = "dashboard"
+
 # Optional KV history. Create a KV namespace, then uncomment and set the id.
 # [[kv_namespaces]]
 # binding = "WAKER_KV"
 # id = "YOUR_KV_NAMESPACE_ID"
 
-# Multi-Codespace mode: uncomment this and the KV binding above, then put the
+# Multi-Codespace mode: uncomment the KV binding above, then put the
 # registry JSON from codespaces.registry.example.json into KV key
 # codespace-registry:v1. Give every registry token_binding its own Worker
 # secret, for example GITHUB_TOKEN_PRIMARY and GITHUB_TOKEN_STANDBY.
-# MULTI_CODESPACE_REGISTRY = "true"

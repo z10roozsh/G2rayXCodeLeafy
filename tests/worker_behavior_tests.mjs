@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
+import { runInNewContext } from "node:vm";
 import worker from "../worker/codespace-waker/src/index.js";
 
 const originalFetch = globalThis.fetch;
@@ -159,6 +160,20 @@ async function testFailedSecretRateLimit() {
   console.log("PASS: Worker rate-limits repeated bad wake secrets");
 }
 
+async function testMappedClientSharesOnlyItsOwnIpv4Budget() {
+  const env = baseEnv({ WAKER_KV: makeKv() });
+  async function status(ip) {
+    const request = makeRequest("/api/health", "wrong-secret");
+    request.headers.set("cf-connecting-ip", ip);
+    return (await worker.fetch(request, env, {})).status;
+  }
+  for (let i = 0; i < 10; i++) assert.equal(await status("::ffff:192.0.2.10"), 401);
+  assert.equal(await status("::ffff:c000:20a"), 429);
+  assert.equal(await status("192.0.2.10"), 429);
+  assert.equal(await status("::ffff:192.0.2.11"), 401);
+  console.log("PASS: mapped addresses share only their corresponding IPv4 budget");
+}
+
 async function testFailedSecretIpv6PrefixSharesBudget() {
   const kv = makeKv();
   const env = baseEnv({ WAKER_KV: kv });
@@ -212,6 +227,39 @@ async function testPrivatePortRedirectClassification() {
     }
   }
   console.log("PASS: Worker identifies GitHub login redirects without treating unrelated redirects as authentication");
+}
+
+async function testReadyPrimaryCancelsStalledOptionalProbe() {
+  const kv = makeKv();
+  await kv.put("codespace-registry:v1", JSON.stringify({
+    default_codespace_id: "main",
+    codespaces: [{ id: "main", name: "behavior-space", token_binding: "GITHUB_TOKEN", route_ports: [443, 8443] }]
+  }));
+  for (const path of ["/api/health", "/api/wake"]) {
+    let aborted = false;
+    globalThis.fetch = async (input, init) => {
+      if (String(input).includes("api.github.com")) {
+        return Response.json({ name: "behavior-space", state: "Available" });
+      }
+      if (!String(input).includes("-8443.")) return new Response("", { status: 200 });
+      return new Promise((resolve, reject) => {
+        const safety = setTimeout(() => resolve(new Response("", { status: 400 })), 1500);
+        init.signal.addEventListener("abort", () => {
+          clearTimeout(safety);
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+    };
+    const result = await worker.fetch(makeRequest(path), baseEnv({
+      WAKER_KV: kv, ROUTE_FETCH_TIMEOUT_MS: "3000", ROUTE_WAIT_MS: "1000", ROUTE_READY_STABLE_SLEEP_MS: "1"
+    }), {});
+    const body = await responseJson(result);
+    assert.equal(body.route_ready, true);
+    assert.equal(aborted, true);
+    assert.equal(body.route_probes[1].error, "optional_probe_cancelled");
+  }
+  console.log("PASS: a ready primary cancels a stalled optional fetch on health and wake");
 }
 
 async function testOptionalPortDoesNotHoldHealthyPrimaryInSettlingLoop() {
@@ -1462,6 +1510,37 @@ async function testHistorySeparatesFailedProbeDurationFromReadyLatency() {
   console.log("PASS: Worker history separates failed probe duration from ready-route latency");
 }
 
+async function testDashboardPollingIsBoundedAndStopsOnError() {
+  const page = await worker.fetch(new Request("https://worker.example/wake"), baseEnv(), {});
+  const script = (await page.text()).match(/<script>([\s\S]*?)<\/script>/)[1];
+  const timers = new Map();
+  const element = () => ({ addEventListener() {}, appendChild() {}, value: "fixture" });
+  const scope = {
+    document: { getElementById: element, createElement: element },
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); }
+  };
+  runInNewContext(script, scope);
+  scope.ensureCodespaceSelection = async () => true;
+  scope.callApi = async () => ({ ok: true, route_ready: false, retry_after_seconds: null });
+  await scope.startWake();
+  assert.deepEqual([...timers.values()], [5000]);
+  for (let n = 0; n < 60; n++) {
+    assert.equal(timers.size, 1);
+    await [...timers.keys()][0]();
+  }
+  assert.equal(timers.size, 0);
+  await scope.startWake();
+  scope.stopPolling();
+  assert.equal(timers.size, 0);
+  await scope.startWake();
+  scope.callApi = async () => { throw new Error("offline"); };
+  await scope.checkHealth();
+  assert.equal(timers.size, 0);
+  assert.equal(runInNewContext("polling", scope), false);
+  console.log("PASS: dashboard polls at a bounded cadence and releases timers on stop or error");
+}
+
 async function testDashboardIncludesRouteHistorySummaryUi() {
   const response = await worker.fetch(new Request("https://worker.example/wake"), baseEnv(), {});
   const html = await response.text();
@@ -2601,9 +2680,11 @@ try {
   await testDashboardRegistryBypassesOptionalKv();
   await testStalledOptionalHistoryCannotHoldAHealthyResponse();
   await testFailedSecretIpv6PrefixSharesBudget();
+  await testMappedClientSharesOnlyItsOwnIpv4Budget();
   await testWakeIncidentTimestampsAreSampled();
   await testPrivatePortRedirectClassification();
   await testOptionalPortDoesNotHoldHealthyPrimaryInSettlingLoop();
+  await testReadyPrimaryCancelsStalledOptionalProbe();
   await testGithubBodyTimeoutIsBounded();
   await testGithubBodyTimeoutIsBounded("/api/wake");
   await testFailedSecretRateLimit();
@@ -2642,6 +2723,7 @@ try {
   await testColdWakeReturnsAcceptedProgressWithoutHoldingRequestOpen();
   await testHistorySeparatesFailedProbeDurationFromReadyLatency();
   await testDashboardIncludesRouteHistorySummaryUi();
+  await testDashboardPollingIsBoundedAndStopsOnError();
   await testHistoryRejectsBadSecretClearly();
   await testResponsesIncludeSecurityHeaders();
   await testWakeQueuesNotificationsWithWaitUntil();

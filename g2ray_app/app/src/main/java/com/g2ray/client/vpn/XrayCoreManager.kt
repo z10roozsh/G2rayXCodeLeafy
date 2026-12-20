@@ -31,6 +31,7 @@ import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 data class RunningRouteResult(
     val success: Boolean,
@@ -352,11 +353,13 @@ class XrayCoreManager : TunnelCore {
     override val state: StateFlow<TunnelCoreState> = _state.asStateFlow()
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+    @Volatile
     private var startupRetryAllowed = true
-    private var consecutiveStateQueryFailures = 0
+    private val consecutiveStateQueryFailures = AtomicInteger()
     private val nativeRuntime by lazy {
         if (bridge is ReflectionXrayBridge) NativeRuntimeCoordinator.process else NativeRuntimeCoordinator()
     }
+    @Volatile
     private var nativeLease: NativeRuntimeCoordinator.Lease? = null
 
     fun isAvailable(): Boolean = bridge.isAvailable()
@@ -885,7 +888,7 @@ class XrayCoreManager : TunnelCore {
             }
         }
         val leaseStartedAt = SystemClock.elapsedRealtime()
-        nativeLease = withTimeoutOrNull(20_000L) { nativeRuntime.acquireVpn() }
+        nativeLease = nativeRuntime.acquireVpnWithin(20_000L)
         logCoreStartupPhase("core_lease", engine, leaseStartedAt, nativeLease != null)
         if (nativeLease == null) {
             _lastError.value = "Native runtime is still busy; retrying must wait for its owner to stop"
@@ -934,7 +937,7 @@ class XrayCoreManager : TunnelCore {
                 logCoreStartupPhase("core_listener", engine, listenerStartedAt, listenerReady)
                 if (listenerReady) {
                     healthSocksPort = allocatedHealthSocksPort
-                    consecutiveStateQueryFailures = 0
+                    consecutiveStateQueryFailures.set(0)
                     _state.value = TunnelCoreState.Connected
                     return
                 }
@@ -958,11 +961,8 @@ class XrayCoreManager : TunnelCore {
                 delay(100L * (attempt + 1))
             }
         } catch (e: CancellationException) {
-            runCatching { bridge.stop() }
-            healthSocksPort = null
-            consecutiveStateQueryFailures = 0
-            _lastError.value = null
-            _state.value = TunnelCoreState.Disconnected
+            // A cancelled start may already own a running core. Confirm shutdown just as on explicit stop.
+            withContext(kotlinx.coroutines.NonCancellable) { stop() }
             throw e
         } catch (e: Exception) {
             runCatching { bridge.stop() }
@@ -1015,7 +1015,7 @@ class XrayCoreManager : TunnelCore {
 
         return try {
             if (bridge.getState()) {
-                consecutiveStateQueryFailures = 0
+                consecutiveStateQueryFailures.set(0)
                 true
             } else {
                 _lastError.value = "Xray stopped unexpectedly"
@@ -1023,9 +1023,9 @@ class XrayCoreManager : TunnelCore {
                 false
             }
         } catch (e: Exception) {
-            consecutiveStateQueryFailures++
+            val failures = consecutiveStateQueryFailures.incrementAndGet()
             _lastError.value = "Failed to check Xray state: ${e.localizedMessage ?: e.javaClass.simpleName}"
-            if (consecutiveStateQueryFailures >= STATE_QUERY_FAILURES_BEFORE_ERROR) {
+            if (failures >= STATE_QUERY_FAILURES_BEFORE_ERROR) {
                 _state.value = TunnelCoreState.Error
                 false
             } else {
@@ -1059,7 +1059,7 @@ class XrayCoreManager : TunnelCore {
         }
         if (!bridge.isAvailable()) {
             healthSocksPort = null
-            consecutiveStateQueryFailures = 0
+            consecutiveStateQueryFailures.set(0)
             _lastError.value = null
             _state.value = TunnelCoreState.Disconnected
             return
@@ -1080,7 +1080,7 @@ class XrayCoreManager : TunnelCore {
         if (stopped) {
             nativeLease?.close()
             nativeLease = null
-            consecutiveStateQueryFailures = 0
+            consecutiveStateQueryFailures.set(0)
             _lastError.value = null
             _state.value = TunnelCoreState.Disconnected
         } else {

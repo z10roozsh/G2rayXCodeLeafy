@@ -40,6 +40,20 @@ class NativeRuntimeCoordinatorTest {
     }
 
     @Test
+    fun boundedWaitLeavesTheCurrentOwnerIntactAndAllowsASecondAttempt() = runTest {
+        val runtime = NativeRuntimeCoordinator()
+        val probe = runtime.tryAcquireProbe()!!
+        assertNull(runtime.acquireVpnWithin(100))
+        assertFalse(runtime.hasWaitingVpnStart())
+        assertNull(runtime.tryAcquireProbe())
+        probe.close()
+        val lease = runtime.acquireVpnWithin(100)!!
+        assertNull(runtime.tryAcquireProbe())
+        lease.close()
+        assertNotNull(runtime.tryAcquireProbe()?.also { it.close() })
+    }
+
+    @Test
     fun persistentReconnectBackoffIsFiniteAndCapped() {
         assertEquals(5_000L, G2RayVpnService.reconnectBackoffMs(0))
         assertEquals(10_000L, G2RayVpnService.reconnectBackoffMs(1))

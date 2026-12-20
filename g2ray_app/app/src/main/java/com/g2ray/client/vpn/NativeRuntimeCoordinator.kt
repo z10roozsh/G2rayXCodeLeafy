@@ -1,6 +1,7 @@
 package com.g2ray.client.vpn
 
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -27,6 +28,17 @@ internal class NativeRuntimeCoordinator {
             return null
         }
         return Lease { gate.unlock(owner) }
+    }
+
+    // A timeout can win just after lock acquisition, before the result reaches the caller.
+    suspend fun acquireVpnWithin(timeoutMs: Long): Lease? {
+        var acquired: Lease? = null
+        try {
+            withTimeoutOrNull(timeoutMs) { acquired = acquireVpn() } ?: return null
+            return acquired.also { acquired = null }
+        } finally {
+            acquired?.close()
+        }
     }
 
     suspend fun acquireVpn(): Lease {

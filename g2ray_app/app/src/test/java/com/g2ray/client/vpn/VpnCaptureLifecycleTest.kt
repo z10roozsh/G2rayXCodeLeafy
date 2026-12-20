@@ -268,7 +268,8 @@ class VpnCaptureLifecycleTest {
             })
             retired.onDestroy()
             runCurrent()
-            assertTrue(entered.isCompleted)
+            val cleanupStarted = entered.isCompleted
+            val protectorDuringCleanup = SocketProtector.vpnService
 
             withService { replacement ->
                 invoke(replacement, "installTunInterface", 0L)
@@ -284,6 +285,8 @@ class VpnCaptureLifecycleTest {
                 release.complete(Unit)
                 finishCleanup(retired)
 
+                assertTrue(cleanupStarted)
+                assertSame("Protect sockets until the old packet engine stops", retired, protectorDuringCleanup)
                 assertSame(replacement, SocketProtector.vpnService)
                 assertEquals(network, SocketProtector.underlyingNetworks.value)
                 assertEquals("Retired cleanup must not publish Disconnected over a newer start",
@@ -292,6 +295,15 @@ class VpnCaptureLifecycleTest {
                     notifications.activeNotifications.any { it.id == G2RayVpnService.NOTIFICATION_ID })
                 assertTrue((field(replacement, "vpnInterface") as ParcelFileDescriptor).fileDescriptor.valid())
             }
+        }
+    }
+
+    @Test fun destroyedServiceReleasesItsOwnProtectorWhenTeardownFinishes() = runTest {
+        withService { service ->
+            invoke(service, "installTunInterface", 0L)
+            service.onDestroy()
+            finishCleanup(service)
+            assertNull(SocketProtector.vpnService)
         }
     }
 

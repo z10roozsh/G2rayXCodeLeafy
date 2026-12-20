@@ -105,17 +105,24 @@ class CodespaceImportDeviceTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val activity = instrumentation.startActivitySync(intent) as MainActivity
         val destroyed = CountDownLatch(1)
+        var testFailure: Throwable? = null
         try {
             lateinit var controller: ConfigSyncController
             instrumentation.runOnMainSync {
+                if (activity.lifecycle.currentState == Lifecycle.State.DESTROYED) {
+                    destroyed.countDown()
+                    return@runOnMainSync
+                }
                 activity.lifecycle.addObserver(LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_DESTROY) destroyed.countDown()
                 })
                 controller = ViewModelProvider(activity)[G2RayViewModel::class.java].configSync
             }
+            check(destroyed.count != 0L) { "Tile activity was destroyed before verification" }
             withTimeout(120_000L) {
                 VpnStateRepository.state.first {
-                    it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby
+                    it.tunnelState == TunnelState.Connected && it.tunnelVerified && !it.usingStandby &&
+                        it.activeAccountId == id
                 }
             }
             reportSync("verified_ms=${elapsed()}")
@@ -146,11 +153,19 @@ class CodespaceImportDeviceTest {
             val saved = after.bindings.getValue(id)
             check(saved.automatic && saved.space == pair.space && saved.secret == pair.secret && saved.port == pair.port)
             check(saved.managedIds == pair.managedIds + added.map { it.id })
+            check(saved.etag != pair.etag) { "Append did not advance the export validator" }
             reportSync("append_observed_ms=${elapsed()} added=${added.size} preserved=${before.profiles.size} selection_and_routing_unchanged=true")
             check(ConfigSync().fetch(saved.pair(), requireNotNull(saved.etag)) == SyncResult.Status.Current)
+        } catch (failure: Throwable) {
+            testFailure = failure
+            throw failure
         } finally {
-            instrumentation.runOnMainSync { activity.finish() }
-            check(destroyed.await(10, TimeUnit.SECONDS)) { "Tile activity did not finish" }
+            try {
+                instrumentation.runOnMainSync { if (!activity.isDestroyed) activity.finish() }
+                check(destroyed.await(10, TimeUnit.SECONDS)) { "Tile activity did not finish" }
+            } catch (cleanupFailure: Throwable) {
+                testFailure?.addSuppressed(cleanupFailure) ?: throw cleanupFailure
+            }
         }
     }
 
@@ -300,6 +315,12 @@ class CodespaceImportDeviceTest {
         check(pairing.space == space && pairing.automatic)
         val before = repo.profiles.value
         val saved = before.filter { it.accountId == account.id }
+        val parsed = before.map { VlessUriParser.parse(it.rawUri).getOrThrow() }
+        check(parsed.all { it.security == "tls" && !it.allowInsecure })
+        check(saved.any { it.id == selection.profileId })
+        val selectedRoutes = saved.map { VlessUriParser.parse(it.rawUri).getOrThrow() }
+        check(selectedRoutes.none { CodespaceProfileIdentity.conflictsWith(it, space) })
+        reportSync("all_tls_valid=${parsed.size} selected_endpoints=${selectedRoutes.map { it.address }.distinct().size}")
         val client = ConfigSync()
         val export = client.fetch(pairing.pair(), null)
         check(export is SyncResult.Bundle && export.etag != null)

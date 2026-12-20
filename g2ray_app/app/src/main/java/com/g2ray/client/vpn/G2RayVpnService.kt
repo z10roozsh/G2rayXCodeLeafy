@@ -4638,13 +4638,13 @@ class G2RayVpnService : VpnService() {
         unregisterUnderlyingNetworkMonitor()
         unregisterIdleTransitionMonitor()
 
-        cleanupJob?.invokeOnCompletion {
+        // Dialer callbacks may still arrive while Xray stops. Never clear a newer service.
+        fun releaseOwner() {
+            SocketProtector.releaseService(this)
             scope.cancel()
         }
-        if (cleanupJob?.isActive != true) {
-            scope.cancel()
-        }
-        if (SocketProtector.vpnService === this) SocketProtector.vpnService = null
+        val cleanup = cleanupJob
+        if (cleanup == null) releaseOwner() else cleanup.invokeOnCompletion { releaseOwner() }
         super.onDestroy()
     }
 }

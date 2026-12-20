@@ -401,6 +401,31 @@ class XrayCoreManagerTest {
     }
 
     @Test
+    fun cancelledStartupDoesNotReportDisconnectedWhileCoreStillRuns() = runTest {
+        val bridge = FakeXrayBridge(available = true).apply { stopLeavesCoreRunning = true }
+        val entered = CompletableDeferred<Unit>()
+        val manager = XrayCoreManager(
+            bridge = bridge,
+            runningRouteProbe = FakeRunningRouteProbe(success = true),
+            portAllocator = { 19090 },
+            stopWaitTimeoutMs = 30L,
+            localSocksListenerProbe = LocalSocksListenerProbe { entered.complete(Unit); awaitCancellation() }
+        )
+        val job = launch { manager.start(sampleProfile(), tunFd = 42, datDir = "/tmp") { true } }
+        entered.await()
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+        assertEquals(TunnelCoreState.Error, manager.state.value)
+        assertTrue(manager.measureDelayQuickBatch(listOf(sampleProfile()), "/tmp")
+            ?.single()?.error?.contains("native runtime") == true)
+        bridge.stopLeavesCoreRunning = false
+        manager.stop()
+        assertEquals(TunnelCoreState.Disconnected, manager.state.value)
+        assertTrue(manager.measureDelayQuickBatch(listOf(sampleProfile()), "/tmp")
+            ?.single()?.error?.contains("native runtime") != true)
+    }
+
+    @Test
     fun start_cancelledWhileListenerIsBinding_stopsCoreAndPropagatesCancellation() = runTest {
         val bridge = FakeXrayBridge(available = true)
         val listenerProbeEntered = CompletableDeferred<Unit>()

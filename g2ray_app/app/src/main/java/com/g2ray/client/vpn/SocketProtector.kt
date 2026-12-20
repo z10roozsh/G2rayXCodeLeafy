@@ -16,8 +16,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object SocketProtector {
-    @Volatile
-    var vpnService: G2RayVpnService? = null
+    private val owner = AtomicReference<G2RayVpnService?>(null)
+    var vpnService: G2RayVpnService?
+        get() = owner.get()
+        set(value) = owner.set(value)
+
+    internal fun releaseService(service: G2RayVpnService) {
+        owner.compareAndSet(service, null)
+    }
 
     @Volatile
     private var underlyingNetwork: Network? = null

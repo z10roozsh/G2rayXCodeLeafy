@@ -1441,6 +1441,30 @@ test_route_candidate_stats_track_average_and_success_rate() {
     pass "route candidate stats track rolling average and reliability"
 }
 
+test_fast_errors_do_not_improve_route_rank() {
+    reset_runtime_paths
+    local now routes
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    # A long history makes the reliability penalty small. A 20 ms error must
+    # not win a slower edge first place after just one successful retry.
+    printf '20.0.0.1\t100\t100\t0\t1000\t1000\t1000\t1000\t200\ttrue\t%s\t1000\t0\tready\t0\n' "$now" > "$ROUTE_STATS_FILE"
+    update_route_candidate_stats 20.0.0.1 502 20
+    record_route_candidate_health 20.0.0.1 200 1000 dns ready
+    record_route_candidate_health 20.0.0.2 200 950 dns ready
+    mapfile -t routes < <(cached_usable_fallback_ips)
+    [[ "${routes[*]}" == '20.0.0.2 20.0.0.1' ]] || fail "fast error promoted the slower route: ${routes[*]}"
+
+    update_route_candidate_stats 20.0.0.3 404 20
+    update_route_candidate_stats 20.0.0.3 200 1000
+    awk -F '\t' '$1 == "20.0.0.3" && $12 >= 1000 && $5 == 1000 { ok=1 } END { exit !ok }' "$ROUTE_STATS_FILE" \
+        || fail 'a failed first sample lowered the latency estimate of a recovered route'
+    update_route_candidate_stats 20.0.0.4 200 12000
+    update_route_candidate_stats 20.0.0.4 0 0
+    awk -F '\t' '$1 == "20.0.0.4" && $12 >= 12000 && $8 == 0 && $4 == 1 { ok=1 } END { exit !ok }' "$ROUTE_STATS_FILE" \
+        || fail 'timeout improved a slow estimate or lost the raw result'
+    pass 'fast HTTP errors and timeouts cannot improve route latency or rank'
+}
+
 test_route_candidate_stats_reset_expired_target_history() {
     reset_runtime_paths
     ROUTE_STATS_MAX_AGE_SEC=60
@@ -5914,6 +5938,7 @@ test_cached_route_order_uses_recent_weighted_score
 test_cached_route_order_does_not_overweight_tiny_reliability_delta
 test_last_good_route_decays_before_breaking_ties
 test_route_candidate_stats_track_average_and_success_rate
+test_fast_errors_do_not_improve_route_rank
 test_route_candidate_stats_reset_expired_target_history
 test_route_candidate_stats_prune_expired_non_target_rows
 test_xray_stats_use_inbound_counters_only

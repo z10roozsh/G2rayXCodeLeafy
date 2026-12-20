@@ -5030,12 +5030,15 @@ update_route_candidate_stats() {
                 avg = (successes == 1) ? ms : int((((avg * (successes - 1)) + ms) / successes) + 0.5)
                 min = (min == 0 || ms < min) ? ms : min
                 max = (ms > max) ? ms : max
-                ewma = (ewma == 0) ? ms : int(((ewma * 7 + ms * 3) / 10) + 0.5)
+                ewma = (successes == 1 || ewma == 0) ? ms : int(((ewma * 7 + ms * 3) / 10) + 0.5)
                 recent_failures = int((recent_failures * 7) / 10)
             } else {
                 failures += 1
                 penalty_ms = (ms > 0) ? ms : 9999
-                ewma = (ewma == 0) ? penalty_ms : int(((ewma * 7 + penalty_ms * 3) / 10) + 0.5)
+                # Errors count against reliability. Only slow failures can worsen
+                # an established estimate; a fast error is not a latency sample.
+                if (successes == 0) ewma = 0
+                else if (penalty_ms > ewma) ewma = int(((ewma * 7 + penalty_ms * 3) / 10) + 0.5)
                 recent_failures += 1
             }
             emit(target, samples, successes, failures, avg, min, max, ms, code, usable, checked, ewma, recent_failures, reason, variation)
@@ -5053,7 +5056,7 @@ update_route_candidate_stats() {
                 avg = (usable == "true") ? ms : 0
                 min = (usable == "true") ? ms : 0
                 max = (usable == "true") ? ms : 0
-                ewma = (usable == "true") ? ms : ((ms > 0) ? ms : 9999)
+                ewma = avg
                 recent_failures = (usable == "true") ? 0 : 1
                 emit(target, samples, successes, failures, avg, min, max, ms, code, usable, checked, ewma, recent_failures, reason, 0)
             }
